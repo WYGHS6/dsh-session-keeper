@@ -22,7 +22,13 @@ against this build.
 
 ## [Unreleased]
 
-## [1.2.2-rc.4] — Local candidate
+## [1.2.2-rc.5] — Prerelease
+
+- [PR #1](https://github.com/WYGHS6/dsh-session-keeper/pull/1) by [realz1on](https://github.com/realz1on) exposes `data-category-id` and `data-category-name` on each category row and `data-category-group` on the corresponding container. Sidebar extensions can match categories across renames.
+- Rebuilt the client bundle and source map. The default styling, host code and storage format are unchanged.
+- Offline checks cover nested categories, duplicate names, collapsed groups and escaping. Desktop installation and startup were last verified with plugin RC.4.
+
+## [1.2.2-rc.4] — Prerelease
 
 - Tested installation and startup on Windows 11 with DSH NEXT `2.0.24-next` and core `0.2.2-rc.5` only. Earlier and later desktop and core versions are untested.
 

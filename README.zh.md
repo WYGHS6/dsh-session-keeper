@@ -9,8 +9,8 @@
 | --- | --- |
 | 包名 | `dsh-session-keeper` |
 | 显示名 | **会话管理**（设置 → 插件里的 tab 就是这个名字） |
-| 版本 | `1.2.2-rc.4` |
-| 实测环境 | Windows 11 · DSH NEXT `2.0.24-next` · 内核 `0.2.2-rc.5`。更高和更低版本均未测试 |
+| 版本 | `1.2.2-rc.5`（预发行） |
+| 验证范围 | RC.5 已通过离线检查。RC.4 在 Windows 11、DSH NEXT `2.0.24-next`、内核 `0.2.2-rc.5` 上验证过安装和启动 |
 | 许可 | MIT |
 | 形态 | 一个包内含 Host 入口 + Web Client bundle + Cordis profile patch，不需要另装 Client / Bundle |
 
@@ -24,14 +24,17 @@
 
 ---
 
-## 本地候选版 1.2.2-rc.4
+## 预发行版 1.2.2-rc.5
 
-本版解决 Cordis 开发依赖告警，修复样式内联后的 JS 源码映射偏移，并验证五个样式模块只挂载一次
+[PR #1](https://github.com/WYGHS6/dsh-session-keeper/pull/1) 为侧边栏分类增加了三个 HTML 属性。染色插件现在可以按分类 ID 匹配，无需依赖分类名称或 CSS 类名
 
-- 在分类中点「＋」时，只给 DSH 本次打开的草稿分配分类，切换工作区不会误移原会话
-- 归档筛选或拖动排序后，隐藏项和另一组置顶状态的会话保留原有位置。侧边栏支持方向键、Home、End、回车和空格
-- 回收站支持按会话 ID、批次 ID 和日期筛选。匹配时显示整个批次，筛选期间禁用全局操作
-- 预览会核对返回的会话与批次。旧版后端无法确认批次时会显示失败提示，升级时请同时更新插件前后端
+| 元素 | 属性 | 值 |
+| --- | --- | --- |
+| 分类行 | `data-category-id` | 分类 ID |
+| 分类行 | `data-category-name` | 当前分类名 |
+| 分组容器 | `data-category-group` | 对应的分类 ID |
+
+同名分类可以拥有不同的 ID，重命名后 ID 保持不变。嵌套分类可以从分类行调用 `closest('[data-category-group]')` 找到最近的容器。本次更新保留原有配色，具体颜色由下游插件设置
 
 ## 为什么会有这个分支（源于什么）
 
@@ -156,26 +159,10 @@ sessions 目录，持久化层就读不到它了。
 
 ## 安装
 
-shell 里要能用 `dsh` 命令，然后装到未修改的 dsh Web profile：
+从 [GitHub 预发行页](https://github.com/WYGHS6/dsh-session-keeper/releases/tag/v1.2.2-rc.5) 下载 `dsh-session-keeper-1.2.2-rc.5.tgz`。此版本未发布到 npm。使用 DSH CLI 时，在下载目录执行下方命令，按需将 `web` 替换为实际配置名
 
 ```sh
-dsh plugin --profile web add dsh-session-keeper
-dsh --profile web
-```
-
-在 dsh 源码仓库里跑的话，用它自己的 launcher：
-
-```sh
-pnpm dsh plugin --profile web add dsh-session-keeper
-pnpm dsh --profile web
-```
-
-仓库里已含生成好的运行时文件，**不需要额外构建插件**。
-
-从 tarball 装（离线或想锁定版本时）：
-
-```sh
-dsh plugin --profile web add ./dsh-session-keeper-1.2.2-rc.4.tgz
+dsh plugin --profile web add ./dsh-session-keeper-1.2.2-rc.5.tgz
 ```
 
 装完**重启 dsh**。插件注册三个 slot：`sidebar.workspaces`、`settings.plugins.tab`、`sidebar.footer.action`，
@@ -226,7 +213,9 @@ dsh plugin --profile web add ./dsh-session-keeper-1.2.2-rc.4.tgz
 
 ## 兼容性
 
-会话管理 `1.2.2-rc.4` 仅在 Windows 11 的 **DSH NEXT `2.0.24-next`（内核 `0.2.2-rc.5`）** 上验证过安装和启动。菜单、分类嵌套、归档和回收站使用本地测试检查，涉及数据变更的用例使用模拟会话。
+`1.2.2-rc.5` 通过了离线构建、类型检查、回归测试和 React 静态渲染对比，未在桌面端重新安装验证。插件版本与内核版本独立编号。
+
+上一版会话管理 `1.2.2-rc.4` 仅在 Windows 11 的 **DSH NEXT `2.0.24-next`（内核 `0.2.2-rc.5`）** 上验证过安装和启动。菜单、分类嵌套、归档和回收站使用本地测试检查，涉及数据变更的用例使用模拟会话。
 
 **更高或更低的桌面端及内核版本均未测试**，兼容性未知。`peerDependencies` 中的版本范围只用于依赖解析。使用其他版本时，建议先在独立配置中用测试会话验证移动、归档、删除和恢复。
 
