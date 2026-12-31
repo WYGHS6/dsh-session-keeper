@@ -9,7 +9,8 @@ Every Workspace keeps its own categories, every session belongs to at most one c
 | --- | --- |
 | Package | `dsh-session-keeper` |
 | Display name | **会话管理** (Session Manager) — the tab under Settings → Plugins |
-| Version | `1.2.1` |
+| Version | `1.2.2-rc.4` |
+| Tested on | Windows 11 · DSH NEXT `2.0.24-next` · core `0.2.2-rc.5`. Earlier and later versions are untested. |
 | License | MIT |
 | Shape | Host entry + Web client bundle + Cordis profile patch in one package. No separate Client or Bundle package. |
 
@@ -25,6 +26,15 @@ Every Workspace keeps its own categories, every session belongs to at most one c
 > write into one category document. Pick one — this fork, or upstream.
 
 ---
+
+## Local candidate 1.2.2-rc.4
+
+This build verifies JavaScript source positions after embedding all five stylesheets. The development dependency now supports Cordis 4.1.0.
+
+- The plus button in a category uses the draft ID supplied by DSH. Switching workspaces during navigation cannot reassign the previously selected session.
+- Pinned and hidden sessions retain their positions during filtered reordering. Use the arrow keys, Home, End, Enter and Space to navigate the sidebar.
+- Filter the recycle bin by session ID, batch ID or date. Each match shows the whole batch. Global actions are disabled while a filter is active.
+- Preview verifies the returned session and batch. An older host that cannot confirm the batch will display an error. Update both plugin components together.
 
 ## Why this fork exists
 
@@ -146,7 +156,7 @@ The bin manager lives under **Settings → Plugins → 会话管理**:
 
 - grouped **by batch**, showing deletion time, session count and size;
 - **看内容 / View content** opens that session's stored transcript, so a second delete is an informed decision;
-- **撤回最近一批 / Undo newest batch** puts the newest batch back;
+- **Restore batch** returns the selected batch. **Undo latest batch** targets the top entry shown. Resolve any file conflicts and retry without overwriting newer files;
 - **彻底删除** (one batch) and **清理过期** (keep the newest 20 batches / 30 days by default) — **both are irreversible**;
 - **清空回收站 / Empty bin** purges every batch at once.
 
@@ -179,7 +189,7 @@ The repository already contains generated runtime files, so **no separate plugin
 From a tarball (offline, or to pin a version):
 
 ```sh
-dsh plugin --profile web add ./dsh-session-keeper-1.2.1.tgz
+dsh plugin --profile web add ./dsh-session-keeper-1.2.2-rc.4.tgz
 ```
 
 Restart dsh afterwards. The plugin registers three slots — `sidebar.workspaces`, `settings.plugins.tab` and
@@ -236,9 +246,9 @@ breaks shell-level layout problems.
 
 ## Compatibility
 
-The plugin targets the current dsh prerelease plugin APIs and is intended to work with an **unmodified** dsh
-installation. dsh does not promise prerelease compatibility across versions — update dsh and this plugin
-together when upgrading.
+Installation and startup of `1.2.2-rc.4` were verified only on **DSH NEXT `2.0.24-next` with core `0.2.2-rc.5` on Windows 11**. Local checks covered menus, nested categories, archiving, and the recycle bin. Tests that changed data used synthetic sessions.
+
+**Earlier and later versions of both the desktop app and the core are untested.** Compatibility is unknown outside this setup. The ranges in `peerDependencies` describe dependency resolution. On other versions, try moving, archiving, deleting, and restoring test sessions in a separate profile first.
 
 ## Repository layout
 

@@ -1,4 +1,5 @@
 node_modules/
+.devtypes/
 *.tgz
 .DS_Store
 *.tsbuildinfo

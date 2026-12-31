@@ -9,10 +9,10 @@ import type { WorkspaceId } from '@deepseek-ai/dsh-workspace'
 import type { DomainGlobal } from '@deepseek-ai/dsh-storage-domain'
 import { sessionCategoriesDomainSpec } from './spec.ts'
 import {
-  listBatches, listTrashedSessions, moveSessionLog, persistBatch, purgeBatch, readTranscript,
+  createBatchId, listBatches, listTrashedSessions, locateSession, moveSessionLog, persistBatch, purgeBatch, readNamedBatch, readTranscript,
   recycleArtifacts, restoreBatch, scanSession, sweepTrash, trashRoot,
 } from './recycle.ts'
-import type { AllowedArtifact, RecycleBatch, RecycledSession, StoredSessionId } from './recycle.ts'
+import type { RecycleBatch, RecycledSession } from './recycle.ts'
 import type {
   SessionCategory, SessionCategoryAssignment, SessionCategoryCreateRequest,
   SessionCategoryDocument, SessionCategoryGetRequest, SessionCategoryGetResult,
@@ -22,6 +22,7 @@ import type {
   SessionCategoryDeleteRequest, PendingCategoryArchive,
 } from './types.ts'
 import type {
+  RecycleReply, StoredSessionId,
   SessionRecycleDeleteRequest, SessionRecycleDeleteResult, SessionRecycleListResult,
   SessionRecyclePurgeRequest, SessionRecyclePurgeResult, SessionRecycleScanRequest,
   SessionRecycleScanResult, SessionRecycleSweepRequest, SessionRecycleSweepResult,
@@ -209,11 +210,19 @@ export class SessionCategoriesService extends TypertRemoteService {
       }
       const targetWorkspace = category === undefined ? undefined : this.ctx.workspaceRegistry.get(category.workspaceId)
       if (category !== undefined && targetWorkspace === undefined) return reject({ code: 'workspace-not-found', workspaceId: category.workspaceId })
-      if (category !== undefined) for (const sessionId of request.sessionIds) if (!targetWorkspace!.sessionIds.includes(sessionId)) return reject({ code: 'session-not-in-workspace', sessionId })
-      const assignments = request.sessionIds.reduce((items, sessionId) => {
-        const without = items.filter(item => item.sessionId !== sessionId)
-        return category === undefined ? without : [...without, { sessionId, categoryId: category.id }]
-      }, [...document.assignments] as SessionCategoryAssignment[])
+      if (targetWorkspace !== undefined) {
+        const members = new Set(targetWorkspace.sessionIds)
+        for (const sessionId of request.sessionIds) {
+          if (!members.has(sessionId)) return reject({ code: 'session-not-in-workspace', sessionId })
+        }
+      }
+      // A repeated id previously moved to the end again. Deduplicate from the
+      // right to keep that ordering without copying the list for every session.
+      const moved = new Set([...request.sessionIds].reverse())
+      const assignments = document.assignments.filter(item => !moved.has(item.sessionId))
+      if (category !== undefined) {
+        for (const sessionId of [...moved].reverse()) assignments.push({ sessionId, categoryId: category.id })
+      }
       const workspaceId = category?.workspaceId ?? this.workspaceForSession(request.sessionIds[0])
       if (assignments.length === document.assignments.length && assignments.every((item, index) => item.sessionId === document.assignments[index]?.sessionId && item.categoryId === document.assignments[index]?.categoryId)) {
         return workspaceId === undefined ? reject({ code: 'session-not-in-workspace', sessionId: request.sessionIds[0]! }) : this.noop(workspaceId, document)
@@ -268,71 +277,103 @@ export class SessionCategoriesService extends TypertRemoteService {
    * @returns the batch id to pass to `undoDeleteSessions`, or a failure code.
    */
   @Remote('deleteSessions')
-  async deleteSessions(request: SessionRecycleDeleteRequest): Promise<SessionRecycleDeleteResult> {
+  async deleteSessions(request: SessionRecycleDeleteRequest): Promise<RecycleReply<SessionRecycleDeleteResult>> {
     const scope = request.scope ?? 'record'
     const withArtifacts = scope === 'artifacts' || scope === 'everything'
-    const workspace = request.workspaceId === undefined
-      ? undefined
-      : this.ctx.workspaceRegistry.get(request.workspaceId)
+    const registry = this.ctx.workspaceRegistry
+    const sessionIds = [...new Set(request.sessionIds)] as SessionId[]
+    if (sessionIds.length === 0) return { ok: false, error: { code: 'no-sessions' } }
+    // Fail a stale selection before stopping activity or moving any valid logs.
+    for (const sessionId of sessionIds) {
+      if ((await locateSession(sessionId)).length === 0) {
+        return { ok: false, error: { code: 'session-log-not-found', sessionId } }
+      }
+    }
+    const pinOrder = [...(registry.pinnedSessionIds ?? [])]
     const stamp = new Date().toISOString()
-    const batchId = stamp.replace(/[:.]/g, '-')
+    const batchId = createBatchId(stamp)
     const batchDir = join(trashRoot(), batchId)
     const entries: RecycledSession[] = []
-    const detachedFrom: string[] = []
+    const detached: { sessionId: StoredSessionId; workspaceId: string }[] = []
     const wasArchived: StoredSessionId[] = []
-    let artifacts: AllowedArtifact[] = []
-
-    for (const sessionId of request.sessionIds) {
-      // Archive first: a Session that is pinned or selected disappears from the
-      // browser immediately, and archiving is the only signal the workspace
-      // registry offers that survives a restart. The undo path always
-      // un-archives, so an archive made here is a one-way door we then reopen.
-      if (request.workspaceId !== undefined) {
-        try {
-          const entry = this.ctx.workspaceRegistry.get(request.workspaceId)
-          if (entry.archivedSessionIds.includes(sessionId)) wasArchived.push(sessionId)
-          else await entry.archiveSession(sessionId, { stopActivity: true })
-          if (entry.sessionIds.includes(sessionId)) {
-            await entry.detachSession(sessionId)
-            detachedFrom.push(request.workspaceId)
-          }
-        } catch {
-          // The log move below is the operation the user asked for; a registry
-          // that refuses this id must not abort it.
-        }
-      }
-      if (withArtifacts && artifacts.length === 0 && request.sessionIds.length === 1) {
-        const scan = await scanSession(sessionId)
-        artifacts = scan.artifacts.allowed
-      }
-      const moved = await moveSessionLog(sessionId, batchDir, {
-        ...(request.workspaceId === undefined ? {} : { workspaceId: request.workspaceId }),
-        ...(workspace === undefined ? {} : { workspacePath: workspace.path }),
-      })
-      if (!moved.ok) {
-        const { code, sessionId: failedId } = moved.error
-        return { ok: false, error: failedId === undefined ? { code } : { code, sessionId: failedId } }
-      }
-      entries.push(moved.entry)
-    }
-
-    const artifactEntries = withArtifacts && artifacts.length > 0
-      ? await recycleArtifacts(batchDir, artifacts)
-      : []
     const batch: RecycleBatch = {
       batchId,
       deletedAt: stamp,
       ...(request.reason === undefined ? {} : { reason: request.reason }),
       scope,
       entries,
-      ...(artifactEntries.length === 0 ? {} : { artifactEntries }),
-      ...(wasArchived.length === 0 ? {} : { wasArchived }),
-      ...(detachedFrom.length === 0 ? {} : {
-        detachedFrom: entries.flatMap((entry): { sessionId: StoredSessionId; workspaceId: string }[] =>
-          entry.workspaceId === undefined ? [] : [{ sessionId: entry.sessionId, workspaceId: entry.workspaceId }]),
-      }),
     }
-    await persistBatch(batchDir, batch)
+    try {
+      for (const sessionId of sessionIds) {
+        const workspaceId = request.workspaceId ?? this.workspaceForSession(sessionId)
+        const workspace = workspaceId === undefined ? undefined : registry.get(workspaceId as WorkspaceId)
+        const archivedBefore = registry.archivedSessionIds.includes(sessionId)
+        const pinnedBefore = pinOrder.includes(sessionId)
+        let movedLog = false
+        try {
+          if (!archivedBefore) {
+            try {
+              // Archiving stops active work and removes its pin in the same write.
+              await registry.archiveSession(sessionId, { stopActivity: true })
+            } catch (error) {
+              // A detached log may be absent from DSH's header index. Any other
+              // failure means we cannot safely assume its writer has stopped.
+              if (workspace !== undefined || !(error instanceof WorkspaceUnknownSessionError)) {
+                return { ok: false, error: { code: 'archive-failed', sessionId } }
+              }
+            }
+          }
+          const scan = withArtifacts && sessionIds.length === 1 ? await scanSession(sessionId) : undefined
+          const moved = await moveSessionLog(sessionId, batchDir, {
+            ...(workspaceId === undefined ? {} : { workspaceId: workspaceId }),
+            ...(workspace === undefined ? {} : { workspacePath: workspace.path }),
+          })
+          if (!moved.ok) return { ok: false, error: moved.error }
+          movedLog = true
+          entries.push(moved.entry)
+          if (archivedBefore) wasArchived.push(sessionId)
+          // Never detach an entry whose log could not be moved.
+          if (workspace?.sessionIds.includes(sessionId) && workspaceId !== undefined) {
+            try {
+              await workspace.detachSession(sessionId)
+              detached.push({ sessionId, workspaceId })
+            } catch {
+              // Registry changes are best effort; the moved log must stay undoable.
+            }
+          }
+          if (scan?.artifacts.allowed.length) {
+            const files = await recycleArtifacts(batchDir, scan.artifacts.allowed)
+            if (files.length > 0) batch.artifactEntries = files
+          }
+        } finally {
+          // A recycled log must not leave an orphan in the archive list. If
+          // moving failed, revert only the archive and pin changes we made.
+          if ((movedLog || !archivedBefore) && registry.archivedSessionIds.includes(sessionId)) {
+            await registry.unarchiveSession(sessionId).catch(() => {
+              this.ctx.logger.warn('Session recycle: could not release the archive entry for %s', sessionId)
+            })
+          }
+          if (!movedLog && pinnedBefore && !registry.pinnedSessionIds.includes(sessionId)) {
+            await registry.pinSession(sessionId).catch(() => {
+              this.ctx.logger.warn('Session recycle: could not restore the pin for %s', sessionId)
+            })
+          }
+        }
+      }
+    } finally {
+      // Another writer can remove or lock a later log after preflight. Keep all
+      // earlier moves visible to Undo on both a returned error and a thrown one.
+      if (entries.length > 0) {
+        if (wasArchived.length > 0) batch.wasArchived = wasArchived
+        const movedIds = new Set(entries.map(entry => entry.sessionId))
+        const wasPinned = pinOrder.filter(id => movedIds.has(id))
+        if (wasPinned.length > 0) batch.wasPinned = wasPinned
+        if (detached.length > 0) batch.detachedFrom = detached
+        await persistBatch(batchDir, batch)
+      }
+    }
+    const artifactEntries = batch.artifactEntries ?? []
+    const detachedFrom = detached.map(entry => entry.workspaceId)
     // Drop the category assignments of Sessions that no longer exist, so the
     // browser does not keep rendering a row for a removed log.
     await this.forgetSessions().catch(() => undefined)
@@ -358,44 +399,54 @@ export class SessionCategoriesService extends TypertRemoteService {
    * @returns which Sessions came back and which could not.
    */
   @Remote('undoDeleteSessions')
-  async undoDeleteSessions(request: SessionRecycleUndoRequest = {}): Promise<SessionRecycleUndoResult> {
-    const batches = await listBatches()
-    const batch = request.batchId === undefined ? batches[0] : batches.find(item => item.batchId === request.batchId)
-    const result = await restoreBatch(request.batchId === undefined ? {} : { batchId: request.batchId })
+  async undoDeleteSessions(request: SessionRecycleUndoRequest = {}): Promise<RecycleReply<SessionRecycleUndoResult>> {
+    const batch = request.batchId === undefined ? (await listBatches())[0] : await readNamedBatch(request.batchId)
+    if (batch === undefined) return { ok: false, error: { code: 'no-batch' } }
+    // Metadata and disk restore must refer to the same batch even if another
+    // window deletes a Session between listBatches() and restoreBatch().
+    const result = await restoreBatch({ batchId: batch.batchId })
     if (!result.ok) return { ok: false, error: { code: result.error.code } }
     const rearchived: StoredSessionId[] = []
     const reattached: StoredSessionId[] = []
-    if (batch !== undefined) {
-      const workspaceIds = new Set<string>()
-      for (const entry of batch.entries) if (entry.workspaceId !== undefined) workspaceIds.add(entry.workspaceId)
-      for (const workspaceId of workspaceIds) {
-        const restoredHere = batch.entries
-          .filter(entry => entry.workspaceId === workspaceId && result.restored.includes(entry.sessionId))
-          .map(entry => entry.sessionId)
-        if (restoredHere.length === 0) continue
+    const registry = this.ctx.workspaceRegistry
+    const restored = new Set(result.restored)
+    for (const entry of batch.entries) {
+      const sessionId = entry.sessionId as SessionId
+      if (!restored.has(sessionId)) continue
+      if (entry.workspaceId !== undefined) {
         try {
-          const entry = this.ctx.workspaceRegistry.get(workspaceId)
-          for (const sessionId of restoredHere) {
-            if (!entry.sessionIds.includes(sessionId)) {
-              await entry.attachSession(sessionId)
-              reattached.push(sessionId)
-            }
-          }
-          // Re-archive only when the archive was NOT made by this delete:
-          // an archive made by the delete is undone, a pre-existing one stays.
-          for (const sessionId of restoredHere) {
-            const wasArchivedBefore = (batch.wasArchived ?? []).includes(sessionId)
-            const archivedNow = entry.archivedSessionIds.includes(sessionId)
-            if (wasArchivedBefore && !archivedNow) {
-              await entry.archiveSession(sessionId, { stopActivity: false })
-              rearchived.push(sessionId)
-            } else if (!wasArchivedBefore && archivedNow) {
-              await entry.unarchiveSession(sessionId)
-            }
+          const workspace = registry.get(entry.workspaceId as WorkspaceId)
+          if (workspace && !workspace.sessionIds.includes(sessionId)) {
+            await workspace.attachSession(sessionId)
+            reattached.push(sessionId)
           }
         } catch {
-          // A Workspace that vanished must not fail the log restore.
+          // A missing directory or rejected cwd must not block the other rows.
+          this.ctx.logger.warn('Session recycle: could not reattach %s to its workspace', sessionId)
         }
+      }
+      // Archive state belongs to the registry even for a log without an owner.
+      try {
+        const archived = registry.archivedSessionIds.includes(sessionId)
+        if (batch.wasArchived?.includes(sessionId)) {
+          if (!archived) {
+            await registry.archiveSession(sessionId, { stopActivity: false })
+            rearchived.push(sessionId)
+          }
+        } else if (archived) {
+          await registry.unarchiveSession(sessionId)
+        }
+      } catch {
+        this.ctx.logger.warn('Session recycle: could not restore archive state for %s', sessionId)
+      }
+    }
+    // pinSession prepends. Replay oldest first to retain the batch's pin order.
+    for (const id of [...(batch.wasPinned ?? [])].reverse()) {
+      if (!restored.has(id) || batch.wasArchived?.includes(id)) continue
+      try {
+        await registry.pinSession(id as SessionId)
+      } catch {
+        this.ctx.logger.warn('Session recycle: could not restore the pin for %s', id)
       }
     }
     return {
@@ -416,7 +467,7 @@ export class SessionCategoriesService extends TypertRemoteService {
    * @returns every undoable batch with its entries.
    */
   @Remote('listRecycledSessions')
-  async listRecycledSessions(): Promise<SessionRecycleListResult> {
+  async listRecycledSessions(): Promise<RecycleReply<SessionRecycleListResult>> {
     const batches = await listBatches()
     return {
       ok: true,
@@ -445,7 +496,7 @@ export class SessionCategoriesService extends TypertRemoteService {
    * @returns the batches dropped and the bytes reclaimed.
    */
   @Remote('sweepRecycledSessions')
-  async sweepRecycledSessions(request: SessionRecycleSweepRequest = {}): Promise<SessionRecycleSweepResult> {
+  async sweepRecycledSessions(request: SessionRecycleSweepRequest = {}): Promise<RecycleReply<SessionRecycleSweepResult>> {
     const result = await sweepTrash({
       ...(request.maxBatches === undefined ? {} : { maxBatches: request.maxBatches }),
       ...(request.maxAgeDays === undefined ? {} : { maxAgeDays: request.maxAgeDays }),
@@ -463,7 +514,7 @@ export class SessionCategoriesService extends TypertRemoteService {
    * @returns the log size, the artifact list, and every refusal.
    */
   @Remote('scanSession')
-  async scanSession(request: SessionRecycleScanRequest): Promise<SessionRecycleScanResult> {
+  async scanSession(request: SessionRecycleScanRequest): Promise<RecycleReply<SessionRecycleScanResult>> {
     const scan = await scanSession(request.sessionId)
     return {
       ok: true,
@@ -491,8 +542,8 @@ export class SessionCategoriesService extends TypertRemoteService {
    * @returns the readable rows, and whether the log was found and where.
    */
   @Remote('readTranscript')
-  async readTranscript(request: SessionRecycleTranscriptRequest): Promise<SessionRecycleTranscriptResult> {
-    const report = await readTranscript(request.sessionId, request.limit ?? 200)
+  async readTranscript(request: SessionRecycleTranscriptRequest): Promise<RecycleReply<SessionRecycleTranscriptResult>> {
+    const report = await readTranscript(request.sessionId, request.limit ?? 200, undefined, request.batchId)
     return { ok: true, value: report }
   }
 
@@ -502,7 +553,7 @@ export class SessionCategoriesService extends TypertRemoteService {
    * @returns one row per trashed Session, newest batch first.
    */
   @Remote('listTrashedSessions')
-  async listTrashedSessions(): Promise<SessionRecycleTrashedResult> {
+  async listTrashedSessions(): Promise<RecycleReply<SessionRecycleTrashedResult>> {
     const sessions = await listTrashedSessions()
     return { ok: true, value: { sessions } }
   }
@@ -517,7 +568,7 @@ export class SessionCategoriesService extends TypertRemoteService {
    * @returns the bytes freed, or a failure code.
    */
   @Remote('purgeBatch')
-  async purgeBatch(request: SessionRecyclePurgeRequest): Promise<SessionRecyclePurgeResult> {
+  async purgeBatch(request: SessionRecyclePurgeRequest): Promise<RecycleReply<SessionRecyclePurgeResult>> {
     const result = await purgeBatch(request.batchId)
     if (!result.ok) {
       return { ok: false, error: result.error.batchId === undefined
@@ -574,14 +625,21 @@ export class SessionCategoriesService extends TypertRemoteService {
   }
 
   private prune(document: SessionCategoryDocument): SessionCategoryDocument {
-    const categories = new Set(document.categories.map(category => category.id))
+    const workspaceByCategory = new Map(document.categories.map(category => [category.id, category.workspaceId]))
     const workspaces = this.ctx.workspaceRegistry
     const archived = new Set(workspaces.archivedSessionIds ?? [])
+    // Workspace.sessionIds is a computed getter; read each roster once per
+    // mutation. Never cache across operations because membership can change.
+    const rosters = new Map<WorkspaceId, Set<SessionId>>()
     const assignments = document.assignments.filter(assignment => {
-      if (!categories.has(assignment.categoryId) || archived.has(assignment.sessionId)) return false
-      const category = document.categories.find(item => item.id === assignment.categoryId)
-      const workspace = category === undefined ? undefined : workspaces.get(category.workspaceId)
-      return workspace?.sessionIds.includes(assignment.sessionId) ?? false
+      const owner = workspaceByCategory.get(assignment.categoryId)
+      if (owner === undefined || archived.has(assignment.sessionId)) return false
+      let members = rosters.get(owner)
+      if (members === undefined) {
+        members = new Set(workspaces.get(owner)?.sessionIds ?? [])
+        rosters.set(owner, members)
+      }
+      return members.has(assignment.sessionId)
     })
     return assignments.length === document.assignments.length ? document : { ...document, assignments }
   }
@@ -600,14 +658,19 @@ export class SessionCategoriesService extends TypertRemoteService {
   }
 
   private descendants(categories: readonly SessionCategory[], root: SessionCategoryId): SessionCategoryId[] {
-    const result: SessionCategoryId[] = []
-    const queue: SessionCategoryId[] = [root]
-    while (queue.length > 0) {
-      const id = queue.shift()!
-      result.push(id)
-      for (const category of categories) if (category.parentId === id) queue.push(category.id)
+    const children = new Map<SessionCategoryId, SessionCategoryId[]>()
+    for (const category of categories) {
+      if (category.parentId === null) continue
+      const siblings = children.get(category.parentId)
+      if (siblings) siblings.push(category.id)
+      else children.set(category.parentId, [category.id])
     }
-    return result
+    // Set iteration includes later additions, preserving breadth-first order.
+    const result = new Set([root])
+    for (const id of result) {
+      for (const child of children.get(id) ?? []) result.add(child)
+    }
+    return [...result]
   }
 
   private async finishArchive(pending: PendingCategoryArchive): Promise<SessionCategoryMutationResult> {
@@ -657,7 +720,12 @@ export class SessionCategoriesService extends TypertRemoteService {
   }
 
   private async recoverPending(): Promise<void> {
-    for (const pending of this.requireGlobal().get().pendingArchive) {
+    const store = this.requireGlobal()
+    for (const { operationId } of store.get().pendingArchive) {
+      // A successful recovery also clears retries targeting the same subtree.
+      // Do not stop activity for a session from an already retired retry.
+      const pending = store.get().pendingArchive.find(item => item.operationId === operationId)
+      if (!pending) continue
       try {
         const result = await this.finishArchive(pending)
         if (!result.ok) this.ctx.logger?.warn?.(`session category archive recovery failed for ${pending.operationId}`)

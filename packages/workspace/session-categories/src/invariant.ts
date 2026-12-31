@@ -20,7 +20,7 @@ export const inject = ['invariants']
 const install: InvariantInstaller = Object.assign(
   (ctx: Context, fail: (message: string) => never) => {
     ctx.on('domain/changed', (change: DomainChanged) => {
-      if (change.domain !== 'session_categories' || change.table !== '') return
+      if (change.domain !== 'session_categories' || change.table !== '' || change.operation !== 'put') return
       const value = sessionCategoryDocumentSchema.parse(change.value)
       const current = ctx.sessionCategories.snapshotAll()
       if (value.revision !== current.revision || JSON.stringify(value) !== JSON.stringify(current)) {

@@ -86,6 +86,18 @@ try {
     assert.deepEqual(flat(g).loose, ['s-loose'])
   })
 
+  test_('a pin cannot bring an archive, a hidden blank or a subagent into the workspace', () => {
+    const extra = [
+      { ...sessions[0], id: 'hidden-blank', blank: true },
+      { ...sessions[0], id: 'child', origin: 'subagent' },
+    ]
+    const archived = ['s-pinned']
+    const g = buildCategoryTree(snapshot, [...sessions, ...extra], { ...view, archivedSessionIds: archived },
+      ['s-pinned', 's-loose', 'hidden-blank', 'child'], archived, true)
+    assert.deepEqual(flat(g), { pinned: ['s-loose'], alpha: ['s-plain'], beta: ['s-other'], loose: [] })
+    assert.equal(g.categories[0].sessionCount, 1)
+  })
+
   console.log('hoist off')
   test_('the pinned session stays in its category', () => {
     const g = buildCategoryTree(snapshot, sessions, view, ['s-pinned'], [], false)

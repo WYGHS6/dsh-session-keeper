@@ -66,7 +66,7 @@ export default defineConfig({
   sourcemap: false,
   // The harness resolves every @deepseek-ai package from its own install tree,
   // and the generated types file is loaded by path rather than bundled.
-  external: [/^@deepseek-ai\//, /^node:/],
+  deps: { neverBundle: [/^@deepseek-ai\//, /^node:/] },
   outputOptions: {
     entryFileNames: '[name].js',
   },

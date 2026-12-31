@@ -5,16 +5,17 @@
  * owner of conversation Workspace pickers. Export discipline follows
  * packages/client/AGENTS.md.
  */
-import type { ClientContext } from './types.ts'
+import type { ClientContext, SessionId } from './types.ts'
+import { openCategoryDraft } from './sessionActions.ts'
 import type {} from '@deepseek-ai/dsh-api-gateway/client'
 import TYPERT_REMOTE from '@deepseek-ai/dsh-session-categories/remote'
 // Type-only: pulls the locale plugin's Context merge (ctx.locale).
 import type {} from '@deepseek-ai/dsh-client-locale/client'
 import type { WorkspaceBrowserInjected } from './contract/slots.ts'
 import { createWorkspaceViewStore } from './stores.ts'
-import { SessionCategoriesController, type SessionCategoriesRemote } from './controller.ts'
+import { SessionCategoriesController, type SessionCategoriesActionResult, type SessionCategoriesRemote } from './controller.ts'
 import { WorkspaceBrowser } from './WorkspaceBrowser.tsx'
-import { SessionManagerSettings } from './SessionManagerSettings.tsx'
+import { SessionManagerSettings, type SessionManagerSettingsInjected } from './SessionManagerSettings.tsx'
 import { SessionManagerLauncher } from './SessionManagerLauncher.tsx'
 import { log, logFail, logOk } from './diagnostics.ts'
 import { en, zh, type WorkspaceKey } from './locales.ts'
@@ -60,27 +61,33 @@ export async function apply(ctx: ClientContext): Promise<void> {
 
   const searchSessions: WorkspaceBrowserInjected['searchSessions'] = async (query, signal) => {
     const result = await ctx.sessions.search(query, signal)
-    if (!result.ok) throw new Error(result.error.message)
-    return result.value
+    if (!result.ok) {
+      // DSH Web ships with the full-text index deliberately disabled.
+      // Distinguish that choice from a real outage without changing the profile.
+      const { message } = result.error
+      if (/SESSION_QUERY_SEARCH_DISABLED|session search is disabled|openAt ["']never["']/i.test(message)) {
+        return { items: [], hasMore: false, metadataOnly: true }
+      }
+      throw new Error(message)
+    }
+    // Older hosts returned a bare array, newer ones include pagination.
+    return 'items' in result.value ? result.value : { items: result.value, hasMore: false }
   }
 
-  const browserInjected = (): WorkspaceBrowserInjected => ({
-    ensureCategories: workspaceId => categories.ensure(workspaceId),
-    createCategory: (workspaceId, parentId, title, beforeCategoryId) =>
-      categories.create(workspaceId, parentId, title, beforeCategoryId),
-    renameCategory: (categoryId, title) => categories.rename(categoryId, title),
-    moveCategory: (categoryId, parentId, beforeCategoryId) =>
-      categories.moveCategory(categoryId, parentId, beforeCategoryId),
-    reorderCategory: (categoryId, beforeCategoryId) => categories.reorderCategory(categoryId, beforeCategoryId),
-    assignSessions: (workspaceId, sessionIds, categoryId) =>
-      categories.assignSessions(workspaceId, sessionIds, categoryId),
-    deleteCategory: (categoryId, operationId) => categories.deleteCategory(categoryId, operationId),
-    // The recycle verbs live on the bin-manager surface (footer dialog and
-    // Settings tab), never on the sidebar, but the shared injected contract
-    // requires the full set — so they are forwarded here rather than left as
-    // "absent", which a future slot would have to special-case. Like every
-    // controller verb they report a Result object; the contract wants the
-    // value or a thrown failure.
+  // All surfaces receive the same unwrapped result, including partial restores.
+  const recycleActions = (): SessionManagerSettingsInjected => ({
+    undoDeleteSession: async (batchId) => {
+      const result = await categories.undoDeleteSession(batchId)
+      if (!result.ok) {
+        log('error', 'undo', result.error.code)
+        throw new Error(result.error.code)
+      }
+      logOk('undo', `restored ${result.value.restored.length}, failed ${result.value.failed.length}`)
+      return result.value
+    },
+    listRecycledSessions: () => categories.listRecycledSessions(),
+    listTrashedSessions: () => categories.listTrashedSessions(),
+    readTranscript: (sessionId, batchId) => categories.readTranscript(sessionId, 200, batchId),
     purgeBatch: async (batchId: string) => {
       const result = await categories.purgeBatch(batchId)
       if (!result.ok) throw new Error(result.error.code)
@@ -91,6 +98,25 @@ export async function apply(ctx: ClientContext): Promise<void> {
       if (!result.ok) throw new Error(result.error.code)
       return result.value
     },
+  })
+
+  const browserInjected = (): WorkspaceBrowserInjected => ({
+    ensureCategories: workspaceId => categories.ensure(workspaceId),
+    startCategorySession: (workspaceId, categoryId) =>
+      openCategoryDraft<SessionId, SessionCategoriesActionResult>(
+        beforeOpen => ctx.uiWorkspace.openWorkspace(workspaceId, beforeOpen),
+        id => categories.assignSessions(workspaceId, [id], categoryId),
+      ),
+    createCategory: (workspaceId, parentId, title, beforeCategoryId) =>
+      categories.create(workspaceId, parentId, title, beforeCategoryId),
+    renameCategory: (categoryId, title) => categories.rename(categoryId, title),
+    moveCategory: (categoryId, parentId, beforeCategoryId) =>
+      categories.moveCategory(categoryId, parentId, beforeCategoryId),
+    reorderCategory: (categoryId, beforeCategoryId) => categories.reorderCategory(categoryId, beforeCategoryId),
+    assignSessions: (workspaceId, sessionIds, categoryId) =>
+      categories.assignSessions(workspaceId, sessionIds, categoryId),
+    deleteCategory: (categoryId, operationId) => categories.deleteCategory(categoryId, operationId),
+    ...recycleActions(),
     // Explicit group actions keep their target; unscoped New Session inherits
     // the current Session Workspace before the recent-Workspace fallback.
     // Opening and starting sessions moved onto the uiWorkspace service, which
@@ -166,16 +192,6 @@ export async function apply(ctx: ClientContext): Promise<void> {
       }
       return result.value
     },
-    undoDeleteSession: async () => {
-      const result = await categories.undoDeleteSession()
-      if (!result.ok) {
-        log('error', 'undo', result.error.code)
-        throw new Error(result.error.code)
-      }
-      logOk('undo', `restored ${result.value.restored.length}, failed ${result.value.failed.length}`)
-      return { ok: true as const, restored: result.value.restored, failed: result.value.failed }
-    },
-    listRecycledSessions: () => categories.listRecycledSessions(),
     insertSessionBefore: async (workspaceId, sessionId, beforeSessionId) => {
       await ctx.workspaces.insertSessionBefore(workspaceId, sessionId, beforeSessionId)
     },
@@ -183,8 +199,7 @@ export async function apply(ctx: ClientContext): Promise<void> {
     pickDirectory: () => ctx.uiWorkspace.pickDirectory(),
     hooks: { categories },
   })
-  // One view store instance is shared by the sidebar browser and the footer
-  // launcher so the archive-filter state stays in step across both surfaces.
+  // Dialog visibility is local to the launcher and never persisted.
   const viewStore = createWorkspaceViewStore()
   // This replacement owns no child slots; its directory chooser is direct.
   ctx.slots.inject('sidebar.workspaces', () => ctx.slots.register(
@@ -224,25 +239,7 @@ export async function apply(ctx: ClientContext): Promise<void> {
         order: 50,
         label: () => ctx.locale.bind(NS)('settings.tab'),
         locale: NS,
-        inject: () => ({
-          listRecycledSessions: () => categories.listRecycledSessions(),
-          undoDeleteSession: () => categories.undoDeleteSession(),
-          listTrashedSessions: () => categories.listTrashedSessions(),
-          readTranscript: (sessionId: string) => categories.readTranscript(sessionId),
-          // The controller reports a Result object; the slot contract wants the
-          // value or a thrown failure, so the translation happens here rather
-          // than at every call site — the same shape the deleteSession verb uses.
-          purgeBatch: async (batchId: string) => {
-            const result = await categories.purgeBatch(batchId)
-            if (!result.ok) throw new Error(result.error.code)
-            return result.value
-          },
-          sweepTrash: async (maxBatches?: number, maxAgeDays?: number) => {
-            const result = await categories.sweepTrash(maxBatches, maxAgeDays)
-            if (!result.ok) throw new Error(result.error.code)
-            return result.value
-          },
-        }),
+        inject: recycleActions,
       },
       SessionManagerSettings,
     ))
@@ -264,26 +261,7 @@ export async function apply(ctx: ClientContext): Promise<void> {
         order: 50,
         label: () => ctx.locale.bind(NS)('settings.launcher'),
         locale: NS,
-        store: viewStore,
-        inject: () => ({
-          listRecycledSessions: () => categories.listRecycledSessions(),
-          undoDeleteSession: () => categories.undoDeleteSession(),
-          listTrashedSessions: () => categories.listTrashedSessions(),
-          readTranscript: (sessionId: string) => categories.readTranscript(sessionId),
-          // The controller reports a Result object; the slot contract wants the
-          // value or a thrown failure, so the translation happens here rather
-          // than at every call site — the same shape the deleteSession verb uses.
-          purgeBatch: async (batchId: string) => {
-            const result = await categories.purgeBatch(batchId)
-            if (!result.ok) throw new Error(result.error.code)
-            return result.value
-          },
-          sweepTrash: async (maxBatches?: number, maxAgeDays?: number) => {
-            const result = await categories.sweepTrash(maxBatches, maxAgeDays)
-            if (!result.ok) throw new Error(result.error.code)
-            return result.value
-          },
-        }),
+        inject: recycleActions,
       },
       SessionManagerLauncher,
     ))

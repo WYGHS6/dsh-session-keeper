@@ -41,8 +41,8 @@ function sliceBalanced(text, from, open = '[', close = ']') {
 // Every place a Menu is called with an `items:` array, paired with the source
 // of that array.
 console.log('Menu call sites')
-const callSites = [...source.matchAll(/jsxs?\(\s*(?:_deepseek_ai_dsh_client_ui_primitives\.)?Menu,\s*\{/g)]
-console.log(`  found ${callSites.length}`)
+const callSites = [...source.matchAll(/jsxs?\)?\(\s*(?:_deepseek_ai_dsh_client_ui_primitives\.)?Menu,\s*\{/g)]
+check('the emitted client contains Menu call sites', callSites.length > 0, String(callSites.length))
 
 for (const [index, site] of callSites.entries()) {
   const braceStart = source.indexOf('{', site.index + site[0].length - 1)

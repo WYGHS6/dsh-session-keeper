@@ -3,6 +3,8 @@
 .root {
   display: flex;
   flex-direction: column;
+  width: 100%;
+  min-width: 0;
   gap: 24px;
   max-width: 720px;
 }
@@ -25,6 +27,17 @@
   font-size: 13px;
   line-height: 20px;
   color: var(--dsw-alias-label-secondary);
+}
+
+.overview > summary {
+  cursor: pointer;
+  font-size: 13px;
+  line-height: 22px;
+  color: var(--dsw-alias-label-secondary);
+}
+
+.overview[open] > summary, .overview > .lead {
+  margin-bottom: 10px;
 }
 
 .featureList {
@@ -83,14 +96,69 @@
   gap: 6px;
 }
 
-.batch {
+.binHeader, .batchActions {
   display: flex;
-  justify-content: space-between;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 12px;
-  padding: 8px 12px;
+  gap: 6px 10px;
+}
+
+.binHeader > :last-child {
+  margin-inline-start: auto;
+}
+
+.filterBar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.filterInput {
+  flex: 1;
+  min-width: 0;
+  padding: 7px 10px;
+  font: inherit;
+  font-size: 13px;
+  line-height: 18px;
+  background: transparent;
+  color: var(--dsw-alias-label-primary);
   border: 1px solid var(--dsw-alias-border-l2);
-  border-radius: 6px;
+  border-radius: 8px;
+}
+
+.filterInput:focus-visible {
+  outline: 2px solid var(--dsw-alias-state-business-primary);
+  outline-offset: 1px;
+}
+
+.filterStatus:not(:empty) {
+  margin-top: 6px;
+}
+
+.match {
+  color: var(--dsw-alias-state-business-primary);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.filterStatus,
+.summary {
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--dsw-alias-label-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.batchInfo {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1 1 155px;
+  min-width: 0;
+}
+
+.deleteAction:not(:disabled) {
+  color: var(--dsw-alias-state-error-primary);
 }
 
 /* One batch in the bin: its head row, then its Sessions nested underneath.
@@ -107,12 +175,9 @@
 
 .batchHead {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 12px;
-}
-
-.batchHead .batchMeta {
-  flex: 1;
+  gap: 8px;
 }
 
 .trashList {
@@ -136,12 +201,17 @@
 
 .trashHead {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 12px;
+  gap: 4px 10px;
 }
 
-.trashHead .batchMeta {
-  flex: 1;
+.trashHead .trashMeta {
+  flex: 1 1 120px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .trashMeta {
@@ -247,7 +317,16 @@
 
 .actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
+}
+
+.actions > button, .batchActions > button {
+  max-width: 100%;
+  white-space: normal;
+  height: auto;
+  min-height: 30px;
+  overflow-wrap: anywhere;
 }
 
 .empty {

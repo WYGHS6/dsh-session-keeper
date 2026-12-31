@@ -1,12 +1,10 @@
 {
   "extends": "./tsconfig.base.client.json",
   "compilerOptions": {
-    "rootDir": "packages/client/ui-session-categories/src",
-    "outDir": "lib/types",
-    "skipLibCheck": true,
-    "noEmit": false,
-    "declaration": true,
-    "emitDeclarationOnly": true
+    "paths": {
+      "@deepseek-ai/dsh-session-categories/types": ["./packages/workspace/session-categories/src/types.ts"],
+      "@deepseek-ai/dsh-session-categories/remote": ["./lib/typert.remote-client"]
+    }
   },
   "include": ["packages/client/ui-session-categories/src/**/*.ts", "packages/client/ui-session-categories/src/**/*.tsx"]
 }

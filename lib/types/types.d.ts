@@ -1,7 +1,7 @@
 /**
  * Public durable values and Remote request/result vocabulary for Session categories.
  * This module contains types only so generated Remote clients do not import Host runtime code.
- * @module dsh-session-categories/types
+ * @module @deepseek-ai/dsh-session-categories/types
  */
 import type { Branded } from '@deepseek-ai/dsh-brand';
 import type { SessionId } from '@deepseek-ai/dsh-session/types';
@@ -154,4 +154,4 @@ export type SessionCategoryGetResult = SessionCategorySuccess | {
     readonly ok: false;
     readonly error: SessionCategoryWorkspaceNotFound;
 };
-//# sourceMappingURL=types.d.ts.map
+export type { RecycledBatchSummary, RecycledSessionSummary, SessionRecycleDeleteRequest, SessionRecycleDeleteResult, SessionRecycleListResult, SessionRecyclePurgeRequest, SessionRecyclePurgeResult, SessionRecycleScanArtifact, SessionRecycleScanRefusal, SessionRecycleScanRequest, SessionRecycleScanResult, SessionRecycleSweepRequest, SessionRecycleSweepResult, SessionRecycleTranscriptRequest, SessionRecycleTranscriptResult, SessionRecycleTrashedResult, SessionRecycleUndoRequest, SessionRecycleUndoResult, TranscriptMessage, TrashedSessionSummary, } from './recycle-types.ts';

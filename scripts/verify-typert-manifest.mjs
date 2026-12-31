@@ -109,9 +109,10 @@ for (const descriptor of descriptors) {
   }
 }
 
-// The four recycle methods are authored by hand, so verify they survived the
+// The eight recycle methods are authored by hand, so verify they survived the
 // injection rather than trusting the count above.
-const EXPECTED = ['deleteSessions', 'undoDeleteSessions', 'listRecycledSessions', 'sweepRecycledSessions']
+const EXPECTED = ['deleteSessions', 'undoDeleteSessions', 'listRecycledSessions', 'sweepRecycledSessions',
+  'scanSession', 'readTranscript', 'listTrashedSessions', 'purgeBatch']
 for (const method of EXPECTED) {
   if (!descriptors.some(descriptor => descriptor.method === method)) note(`missing descriptor for ${method}`)
 }
@@ -153,6 +154,20 @@ if (deleteDescriptor !== undefined) {
   } catch (error) {
     note(`deleteSessions failure result rejected a valid payload: ${error.message}`)
   }
+}
+
+const transcript = descriptors.find(d => d.method === 'readTranscript')
+if (transcript) {
+  const schema = transcript.parameters[0].codec.create()
+  const request = { sessionId: 'session-x', limit: 10 }
+  schema.parse(request)
+  if (schema.parse({ ...request, batchId: 'selected' }).batchId !== 'selected') note('transcript lost batchId')
+  if (schema.safeParse({ ...request, batchId: 1 }).success) note('non-string batchId accepted')
+  const report = transcript.result.create().parse({
+    ok: true, value: { sessionId: 'session-x', batchId: 'selected', found: true, trashed: true,
+      total: 0, toolCalls: 0, messages: [] },
+  })
+  if (report.value.batchId !== 'selected') note('transcript result lost batchId')
 }
 
 if (problems.length > 0) {

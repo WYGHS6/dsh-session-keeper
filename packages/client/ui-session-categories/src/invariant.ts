@@ -6,7 +6,7 @@
 /* jscpd:ignore-start */
 import type { Context } from '@deepseek-ai/cordis'
 import type { InvariantInstaller } from '@deepseek-ai/dsh-invariants'
-import type { SlotRegistry } from '@deepseek-ai/dsh-client-runtime/client'
+import type { SlotCore } from '@deepseek-ai/dsh-client-ui-slots'
 
 const PACKAGE_NAME = '@deepseek-ai/dsh-client-ui-session-categories'
 
@@ -22,7 +22,7 @@ export const inject = ['invariants']
  * validate, which keeps unload and partial activation valid.
  */
 const install: InvariantInstaller = Object.assign((ctx: Context, fail: (message: string) => never) => {
-  const slots = ctx.reflect.get('slots', false) as SlotRegistry | undefined
+  const slots = ctx.reflect.get('slots', false) as SlotCore | undefined
   const remote = ctx.reflect.get('remote', false) as { readonly sessionCategories?: unknown } | undefined
   if (slots === undefined || remote === undefined) return
   const check = (): void => {

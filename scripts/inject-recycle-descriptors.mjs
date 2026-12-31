@@ -201,12 +201,14 @@ const METHODS = [
     requestShape: {
       sessionId: { kind: 'string' },
       limit: { kind: 'optional-number' },
+      batchId: { kind: 'optional-string' },
     },
     resultVariants: [
       {
         ok: true,
         fields: {
           sessionId: { kind: 'string' },
+          batchId: { kind: 'optional-string' },
           found: { kind: 'boolean' },
           trashed: { kind: 'boolean' },
           total: { kind: 'number' },
@@ -440,6 +442,29 @@ if (closing < 0) throw new Error('could not find the descriptors array close')
 next = next.slice(0, closing) + descriptors.join('\n') + '\n' + next.slice(closing)
 
 fs.writeFileSync(target, next)
+// The browser build consumes this checked-in mirror. Keep the embedded
+// request validators in sync with the gateway, even on an incremental build.
+fs.writeFileSync(path.join(root, 'packages/client/ui-session-categories/src/typert.remote-client.js'), next)
+
+// Type the same methods that were just registered, including the nested
+// transport and application envelopes. Preserve the upstream declarations.
+const declaration = path.join(root, 'lib', 'typert.remote-client.d.ts')
+const original = fs.readFileSync(declaration, 'utf8').split(MARKER)[0].trimEnd()
+const namespace = original.match(/interface (TypertRemoteNamespace\$[a-f0-9]+)/)?.[1]
+if (!namespace) throw new Error('Missing sessionCategories namespace declaration')
+const memberLines = METHODS.map(({ method, request, result }) => {
+  const args = request ? 'request: Wire.' + request : ''
+  return '    ' + method + ': (' + args + ') => Promise<RemoteResult<Wire.RecycleReply<Wire.' + result + '>>>'
+})
+const mapLines = METHODS.map(({ method }) =>
+  "    'sessionCategories/" + method + "': " + namespace + "['" + method + "']")
+fs.writeFileSync(declaration, [
+  original, '', MARKER,
+  "import type * as Wire from './types/recycle-types.js'",
+  "declare module '@deepseek-ai/dsh-typert-protocol' {",
+  '  interface ' + namespace + ' {', ...memberLines, '  }',
+  '  interface TypertRemoteMap {', ...mapLines, '  }', '}', '',
+].join('\n'))
 
 console.log(`inject: added ${METHODS.length} descriptors (${METHODS.map(m => m.method).join(', ')})`)
 console.log(`inject: manifest is now ${next.length} bytes`)
@@ -583,8 +608,8 @@ if (hostManifest !== null) {
     + '\n' + TYPES_MARKER + '\n' + typeEntries + '\n' + TYPES_MARKER_END
     + hostNext.slice(typesClose)
 
-  fs.writeFileSync(hostSource, hostNext)
-  console.log(`inject: host manifest updated (${hostSource.endsWith('seed') ? 'seed copy' : 'lib copy'}) — ${hostNext.length} bytes, ${METHODS.length} invocations added`)
+  fs.writeFileSync(hostTarget, hostNext)
+  console.log('inject: host manifest updated in lib with ' + METHODS.length + ' recycle methods')
 } else {
   console.log('inject: no host manifest to update (skipped)')
 }

@@ -26,6 +26,7 @@ import type {
   SessionCategoriesActionResult, SessionCategoriesView,
 } from '../controller.ts'
 import type { createWorkspaceViewStore } from '../stores.ts'
+import type { StoredSessionId } from '../../../../../workspace/session-categories/src/recycle-types.ts'
 
 /**
  * What one delete attempt reports back to the browser.
@@ -67,15 +68,15 @@ export interface DeleteScanOutcome {
  * than claiming the whole batch succeeded.
  */
 export interface UndoDeleteOutcome {
-  restored: readonly SessionId[]
-  failed: readonly { sessionId: SessionId; reason: string }[]
+  restored: readonly StoredSessionId[]
+  failed: readonly { sessionId: StoredSessionId; reason: string }[]
 }
 
 /** One undoable batch, as the recycle bin reports it. */
 export interface RecycledBatchSummary {
   batchId: string
   deletedAt: string
-  sessionIds: readonly SessionId[]
+  sessionIds: readonly StoredSessionId[]
   bytes: number
 }
 
@@ -93,7 +94,7 @@ export interface TranscriptMessage {
 
 /** One Session currently inside the recycle bin. */
 export interface TrashedSessionSummary {
-  sessionId: SessionId
+  sessionId: StoredSessionId
   batchId: string
   deletedAt: string
   bytes: number
@@ -176,6 +177,8 @@ export type WorkspaceBrowserInjected = {
   }
   /** Ensure one Workspace category snapshot is loaded. */
   ensureCategories: (workspaceId: WorkspaceId) => Promise<SessionCategoriesActionResult>
+  /** Assign only the draft identified by this specific navigation. */
+  startCategorySession: (workspaceId: WorkspaceId, categoryId: SessionCategoryId) => Promise<SessionCategoriesActionResult | undefined>
   /** Create one category. */
   createCategory: (
     workspaceId: WorkspaceId,
@@ -222,7 +225,7 @@ export type WorkspaceBrowserInjected = {
   searchSessions: (
     query: string,
     signal: AbortSignal,
-  ) => Promise<{ items: readonly SessionSearchResultItem[]; hasMore: boolean }>
+  ) => Promise<{ items: readonly SessionSearchResultItem[]; hasMore: boolean; metadataOnly?: boolean }>
   /** Maximum number of merged rows rendered for one search. */
   searchResultLimit: number
   /** Rename a Session (explicit user title; resolves on host acceptance). */
@@ -267,8 +270,8 @@ export type WorkspaceBrowserInjected = {
   deleteSession: (sessionId: SessionId, scope?: 'record' | 'artifacts') => Promise<DeleteSessionOutcome>
   /** Ask the Host what a delete would move, without deleting anything. */
   scanSession: (sessionId: SessionId) => Promise<DeleteScanOutcome>
-  /** Put the most recently deleted batch back where it came from. */
-  undoDeleteSession: () => Promise<UndoDeleteOutcome>
+  /** Restore the specified batch, or the most recent batch when omitted. */
+  undoDeleteSession: (batchId?: string) => Promise<UndoDeleteOutcome>
   /** Report what the recycle bin currently holds, newest batch first. */
   listRecycledSessions: () => Promise<readonly RecycledBatchSummary[]>
   /**

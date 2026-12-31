@@ -25,22 +25,20 @@
  * Run: node scripts/test-category-archive.mjs [path-to-installed-index.js]
  */
 import assert from 'node:assert/strict'
-import { mkdtemp, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { createRequire } from 'node:module'
 import { existsSync } from 'node:fs'
-import { pathToFileURL } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
-const DEFAULT_INSTALLED =
-  'C:\\Users\\ASUS 98\\.dsh\\profiles\\desktop\\node_modules\\dsh-session-categories\\lib\\index.js'
-const target = process.argv[2] ?? DEFAULT_INSTALLED
+const target = process.argv[2] ?? fileURLToPath(new URL('../lib/index.js', import.meta.url))
 if (!existsSync(target)) {
   console.error(`FAIL  no Host module at ${target}\n      build and install the plugin first`)
   process.exit(1)
 }
 
 const loaded = await import(pathToFileURL(target).href)
-const { SessionCategoriesService, WorkspaceActiveSessionError } = loaded
+const { SessionCategoriesService } = loaded
+const workspaceModule = createRequire(pathToFileURL(target)).resolve('@deepseek-ai/dsh-workspace')
+const { WorkspaceActiveSessionError } = await import(pathToFileURL(workspaceModule).href)
 if (typeof SessionCategoriesService !== 'function') {
   console.error('FAIL  SessionCategoriesService is not exported')
   process.exit(1)
@@ -187,6 +185,74 @@ console.log('\nretry after an earlier failure')
       `only the unrelated entry should remain, saw ${JSON.stringify(left.map(i => i.operationId))}`)
   })
 }
+
+await check('startup recovery skips retired retries and continues independent pending operations', async () => {
+  const registry = makeRegistry()
+  const document = makeDocument()
+  document.categories.push({ id: 'other-root', workspaceId: WORKSPACE, parentId: null, title: 'Other', order: 1 })
+  document.assignments.push({ sessionId: 'session-other', categoryId: 'other-root' })
+  document.pendingArchive = [
+    { operationId: 'op-primary', categoryIds: [CATEGORY, CHILD], sessionIds: ['session-in-parent', 'session-in-child'] },
+    { operationId: 'op-retry', categoryIds: [CATEGORY, CHILD], sessionIds: ['session-in-parent', 'session-in-child'] },
+    { operationId: 'op-superseded', categoryIds: [CHILD], sessionIds: ['session-moved-away'] },
+    { operationId: 'op-independent', categoryIds: ['other-root'], sessionIds: ['session-other'] },
+  ]
+  const { service, read } = makeService(registry, document)
+  await service.recoverPending()
+  assert.deepEqual(registry.archived, ['session-in-parent', 'session-in-child', 'session-other'])
+  assert.deepEqual(read().pendingArchive, [])
+  assert.equal(read().revision, 3, 'only the two live operations should have committed')
+})
+
+await check('bulk category moves preserve order, deduplicate by last use and consult each roster a bounded number of times', async () => {
+  const registry = makeRegistry()
+  const ids = Array.from({ length: 1500 }, (_, i) => 'session-' + i)
+  const document = makeDocument()
+  document.assignments = ids.map(sessionId => ({ sessionId, categoryId: CATEGORY }))
+  registry.archived.push(ids[0])
+  let rosterReads = 0
+  const workspace = {
+    id: WORKSPACE,
+    get sessionIds() {
+      rosterReads++
+      return ids.slice(0, -1)
+    },
+  }
+  registry.get = id => id === WORKSPACE ? workspace : undefined
+  const { service, read } = makeService(registry, document)
+  const result = await service.moveSessions({
+    sessionIds: [...ids.slice(1, 201), ids[1]], categoryId: CHILD, expectedRevision: 1,
+  })
+  assert.equal(result.ok, true)
+  assert.deepEqual(read().assignments.map(item => item.sessionId), [...ids.slice(201, -1), ...ids.slice(2, 201), ids[1]])
+  assert.ok(read().assignments.slice(-200).every(item => item.categoryId === CHILD))
+  assert.ok(rosterReads <= 2, 'a single batch must not repeatedly materialize the complete roster')
+  const before = read()
+  const rejected = await service.moveSessions({ sessionIds: [ids[1], ids.at(-1)], categoryId: CATEGORY, expectedRevision: 2 })
+  assert.equal(rejected.error.code, 'session-not-in-workspace')
+  assert.equal(read(), before)
+})
+
+await check('recursive deletion preserves sibling order and leaves the other root alone', async () => {
+  const registry = makeRegistry()
+  const document = makeDocument()
+  document.categories.push(
+    { id: 'sibling', workspaceId: WORKSPACE, parentId: CATEGORY, title: 'Sibling', order: 1 },
+    { id: 'grandchild', workspaceId: WORKSPACE, parentId: CHILD, title: 'Grandchild', order: 0 },
+    { id: 'other-root', workspaceId: WORKSPACE, parentId: null, title: 'Other', order: 1 },
+  )
+  document.assignments.push(
+    { sessionId: 'session-in-sibling', categoryId: 'sibling' },
+    { sessionId: 'session-in-grandchild', categoryId: 'grandchild' },
+    { sessionId: 'session-unrelated', categoryId: 'other-root' },
+  )
+  const { service, read } = makeService(registry, document)
+  const result = await service.deleteCategory({ categoryId: CATEGORY, operationId: 'op-tree', expectedRevision: 1 })
+  assert.ok(result.ok)
+  assert.deepEqual(read().categories.map(item => [item.id, item.order]), [['other-root', 0]])
+  assert.deepEqual(read().assignments.map(item => item.sessionId), ['session-unrelated'])
+  assert.deepEqual(registry.archived, ['session-in-parent', 'session-in-child', 'session-in-sibling', 'session-in-grandchild'])
+})
 
 console.log('\na deletion that cannot finish')
 {

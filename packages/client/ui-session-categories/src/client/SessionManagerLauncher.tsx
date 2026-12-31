@@ -20,11 +20,6 @@ import { SessionManagerSettings, type SessionManagerSettingsInjected } from './S
 import type { WorkspaceBrowserProps } from './contract/slots.ts'
 import css from './SessionManagerLauncher.module.css'
 
-type ViewState = { managerOpen: boolean }
-type ViewActions = {
-  openManager: (draft: ViewState) => void
-  closeManager: (draft: ViewState) => void
-}
 
 /**
  * Recycle verbs this entry needs; supplied by the registrant's inject face.
@@ -36,10 +31,6 @@ export type LauncherInjected = SessionManagerSettingsInjected
 interface Props {
   wide: boolean
   t: WorkspaceBrowserProps['t']
-  /** Bound by the slot injector because this entry registers a store. */
-  useStore: <S>(selector: (state: ViewState) => S) => S
-  /** Bound by the slot injector because this entry registers a store. */
-  actions: ViewActions
   listRecycledSessions: LauncherInjected['listRecycledSessions']
   undoDeleteSession: LauncherInjected['undoDeleteSession']
   listTrashedSessions: LauncherInjected['listTrashedSessions']
@@ -49,10 +40,10 @@ interface Props {
 }
 
 export function SessionManagerLauncher({
-  wide, t, useStore, actions, listRecycledSessions, undoDeleteSession, listTrashedSessions, readTranscript,
+  wide, t, listRecycledSessions, undoDeleteSession, listTrashedSessions, readTranscript,
   purgeBatch, sweepTrash,
 }: Props) {
-  const open = useStore(s => s.managerOpen === true)
+  const [open, setOpen] = useState(false)
   // Remount the dialog body on every open so it re-reads the bin instead of
   // showing what it fetched the last time the user looked.
   const [generation, setGeneration] = useState(0)
@@ -69,7 +60,7 @@ export function SessionManagerLauncher({
           icon={<IconArchiveOutlineRegular size={wide ? 16 : 18} />}
           onClick={() => {
             setGeneration(n => n + 1)
-            actions.openManager()
+            setOpen(true)
           }}
         >
           {wide ? label : null}
@@ -77,7 +68,7 @@ export function SessionManagerLauncher({
       </Tooltip>
       <Modal
         open={open}
-        onClose={() => { actions.closeManager() }}
+        onClose={() => { setOpen(false) }}
         closeLabel={t('close')}
         title={label}
         className={css.dialog}

@@ -7,48 +7,62 @@ import type {
   PendingInteractionStatus, SessionId, SessionListState,
   SessionSearchResultItem, SessionSummary, SubagentDescendantSummary,
   WorkspaceId, WorkspaceView,
-} from '../types.ts'
+} from './types.ts'
 import type {
   SessionCategory, SessionCategoryId, SessionCategorySnapshot,
 } from '@deepseek-ai/dsh-session-categories/types'
-import { categoryOrderKey } from './stores.ts'
+import { ARCHIVED_KEY, categoryOrderKey } from './stores.ts'
+
+export { ARCHIVED_KEY }
 
 /**
- * Counts running direct children per parent Session.
- *
- * Replaces the retired `indexSubagentDescendants` export from the old client
- * runtime. That function took the Session **snapshot**, which is keyed by id — * every call site here passes `list.byId` (an object) or an equivalent map, so
- * this signature takes the keyed form too. Taking an array instead was the bug
- * that crashed the whole `sidebar.workspaces` entry with
- * "sessions is not iterable": the slot then fell back to the shipped browser
- * and the plugin's own rows never appeared.
- *
- * @param sessions - Session summaries keyed by id (the list snapshot's `byId`).
- * @returns a map from parent Session id to its running-child count.
+ * Count direct subagent children. A normal fork also has a parentId, so the
+ * origin discriminator matters. Older hosts used a nested subagents array.
+ * Accept both the host's byId dictionary and a category's array of members.
  */
 export function indexSubagentDescendants(
-  sessions: Readonly<Record<string, SessionSummary>> | readonly SessionSummary[] | null | undefined,
-): Map<SessionId, { runningCount: number }> {
-  const counts = new Map<SessionId, number>()
-  // Accept both shapes: the snapshot's keyed `byId`, and a plain array. Being
-  // permissive here is deliberate —a shape mismatch must degrade to "no
-  // subagent badges", never to a thrown error that takes the slot down. That
-  // includes a nullish snapshot, which `Object.values` would otherwise reject.
-  const list: readonly SessionSummary[] = sessions === undefined || sessions === null
-    ? []
-    : Array.isArray(sessions)
-      ? sessions
-      : Object.values(sessions as Record<string, SessionSummary | undefined>).filter(
-        (session): session is SessionSummary => session !== undefined && session !== null,
-      )
-  for (const session of list) {
+  sessions: Readonly<Record<string, SessionSummary | null | undefined>> | readonly SessionSummary[] | null | undefined,
+): Map<SessionId, SubagentDescendantSummary> {
+  const indexed = new Map<SessionId, SubagentDescendantSummary>()
+  const legacy = new Map<SessionId, SubagentDescendantSummary>()
+  const currentParents = new Set<SessionId>()
+  const summaries: readonly (SessionSummary | null | undefined)[] = Object.values(sessions ?? {})
+  for (const session of summaries) {
+    if (session == null) continue
+    if (session.origin === 'subagent' && session.parentId !== undefined) {
+      const parent = session.parentId
+      currentParents.add(parent)
+      if (session.running) indexed.set(parent, { runningCount: (indexed.get(parent)?.runningCount ?? 0) + 1 })
+    }
     for (const child of session.subagents ?? []) {
       if (child.parentId === undefined || child.running !== true) continue
-      counts.set(child.parentId, (counts.get(child.parentId) ?? 0) + 1)
+      legacy.set(child.parentId, { runningCount: (legacy.get(child.parentId)?.runningCount ?? 0) + 1 })
     }
   }
-  const indexed = new Map<SessionId, { runningCount: number }>()
-  for (const [parentId, runningCount] of counts) indexed.set(parentId, { runningCount })
+  for (const [parent, count] of legacy) {
+    if (!currentParents.has(parent)) indexed.set(parent, count)
+  }
+  return indexed
+}
+
+/**
+ * A catalog supersedes inferred membership, even when empty. Running state is
+ * still supplied by byId, which includes children not present in list.ids.
+ */
+export function runningChildren(list: SessionListState): ReadonlyMap<SessionId, SubagentDescendantSummary> {
+  const indexed = indexSubagentDescendants(list.byId)
+  const byId: Readonly<Record<string, SessionSummary>> = list.byId
+  for (const [key, projection] of Object.entries(list.projectionsBySession ?? {})) {
+    const catalog: readonly { id: SessionId; mode?: string }[] | undefined = projection.values.subagentCatalog
+    const parent = byId[key]
+    if (catalog === undefined || parent === undefined) continue
+    const running = new Set<SessionId>()
+    for (const child of catalog) {
+      if (child.mode !== 'external' && byId[child.id]?.running) running.add(child.id)
+    }
+    if (running.size > 0) indexed.set(parent.id, { runningCount: running.size })
+    else indexed.delete(parent.id)
+  }
   return indexed
 }
 
@@ -65,9 +79,9 @@ export function indexSubagentDescendants(
 export function currentSessionId(list: SessionListState | undefined): SessionId | undefined {
   const byId = list?.byId
   if (byId === undefined) return undefined
-  for (const key of Object.keys(byId)) {
-    const session = byId[key]
-    if (session !== undefined && (session.retainedBy?.mainView ?? 0) > 0) return session.id
+  const summaries: readonly SessionSummary[] = Object.values(byId)
+  for (const session of summaries) {
+    if (session != null && (session.retainedBy?.mainView ?? 0) > 0) return session.id
   }
   return undefined
 }
@@ -78,9 +92,6 @@ export const UNGROUPED_KEY = ''
 
 /** Display label for the ungrouped bucket row. */
 export const UNGROUPED_LABEL = 'Ungrouped'
-
-/** Group key for the trailing archive section (workspaceId-less like Ungrouped). */
-export const ARCHIVED_KEY = '__archived__'
 
 /** Display label for the archive section row (renderer substitutes dictionary copy). */
 export const ARCHIVED_LABEL = 'Archived'
@@ -117,7 +128,7 @@ export interface CategoryNode {
   /** Directly assigned Session rows, empty while the category is folded. */
   sessions: readonly SessionNode[]
   /**
-   * Own Session ids in stored manual order, **before** the pin partition.
+   * Own Session ids in stored manual order, before filtering and pinning.
    *
    * This is the account a drag inside the category rewrites. It deliberately
    * excludes the pin lead: pinning is a render-time statement, so committing a
@@ -143,6 +154,8 @@ export interface WorkspaceCategoryGroup {
 /** Viewing inputs for one Workspace's category projection. */
 export interface CategoryTreeView {
   expandedCategories: readonly SessionCategoryId[]
+  /** Children can be absent from workspace membership. Share the full-list tally. */
+  descendants?: ReadonlyMap<SessionId, SubagentDescendantSummary>
   /** Explicit persisted expansion values; an explicit false overrides current-session auto-expansion. */
   expandedCategoryState?: Readonly<Record<string, boolean>>
   currentSessionId?: SessionId
@@ -203,6 +216,8 @@ export interface SearchResultNode {
   pendingInteraction?: PendingInteractionStatus
   /** The registry-global pin set contains this Session. */
   pinned?: boolean
+  /** Keep archived hits identifiable when the search includes both kinds. */
+  archived?: boolean
   running: boolean
   /** Running descendants connected through uninterrupted subagent-origin lineage. */
   runningSubagentCount: number
@@ -223,6 +238,8 @@ export type ArchivedFilter = 'default' | 'show' | 'only'
 /** Viewing state consumed by the derivation. */
 export interface TreeView {
   expandedGroups: readonly string[]
+  /** Shared with the category projection; independent of expansion and order. */
+  descendants?: ReadonlyMap<SessionId, SubagentDescendantSummary>
   /**
    * The full persisted expansion record, needed for the archive section's
    * three-state default: key absent = expanded (the toggle was just switched
@@ -367,15 +384,19 @@ function byRecency(a: SessionSummary, b: SessionSummary): number {
 }
 
 /**
- * Ordinary sessions are visible; among blank sessions, only the current one
- * is visible. Subagent children use their parent header catalog; archived
- * sessions are visible nowhere, while their accounting slots remain so
- * unarchiving restores position.
+ * Top-level rows exclude subagents and all but the selected blank. Search
+ * passes no current id, so even the selected placeholder stays out of hits.
+ * Workspace groups use the default filter; archives have their own section.
  */
-function sessionVisible(session: SessionSummary, current: SessionId | undefined, archived: ReadonlySet<SessionId>): boolean {
-  return session.origin !== 'subagent'
-    && !archived.has(session.id)
-    && (!session.blank || session.id === current)
+function sessionVisible(
+  session: SessionSummary,
+  current: SessionId | undefined,
+  archived: ReadonlySet<SessionId>,
+  filter: ArchivedFilter = 'default',
+): boolean {
+  if (session.origin === 'subagent' || (session.blank && session.id !== current)) return false
+  if (filter === 'show') return true
+  return filter === 'only' ? archived.has(session.id) : !archived.has(session.id)
 }
 
 /**
@@ -440,6 +461,7 @@ function orderedUngrouped(members: readonly SessionSummary[], stored: readonly s
  */
 function groupByWorkspace(
   list: SessionListState,
+  current: SessionId | undefined,
   workspaces: readonly WorkspaceView[],
   archived: ReadonlySet<SessionId>,
   ungroupedOrder: readonly string[] | undefined,
@@ -454,7 +476,7 @@ function groupByWorkspace(
       const summary = list.byId[id]
       if (summary === undefined) continue // account may lead the list pull; the row appears when the summary lands
       accounted.add(id)
-      if (!sessionVisible(summary, currentSessionId(list), archived)) continue
+      if (!sessionVisible(summary, current, archived)) continue
       members.push(summary)
     }
     groups.push(buildGroup(
@@ -465,7 +487,7 @@ function groupByWorkspace(
   const stray = list.ids
     .map(id => list.byId[id])
     .filter((s): s is SessionSummary =>
-      s !== undefined && !accounted.has(s.id) && sessionVisible(s, currentSessionId(list), archived))
+      s !== undefined && !accounted.has(s.id) && sessionVisible(s, current, archived))
   if (stray.length > 0) {
     groups.push(buildGroup(
       UNGROUPED_KEY,
@@ -494,14 +516,13 @@ export function deriveArchiveSection(
   verbArchived: ReadonlySet<SessionId>,
 ): Group | undefined {
   const members: SessionSummary[] = []
+  const current = currentSessionId(list)
   for (const id of list.ids) {
     const s = list.byId[id]
-    if (s === undefined || !verbArchived.has(id)) continue
-    if (s.origin === 'subagent') continue
+    if (s === undefined || !sessionVisible(s, current, verbArchived, 'only')) continue
     members.push(s)
   }
   if (members.length === 0) return undefined
-  members.sort(byRecency)
   return buildGroup(ARCHIVED_KEY, undefined, undefined, undefined, ARCHIVED_LABEL, members, 'recency')
 }
 
@@ -592,23 +613,27 @@ export function buildCategoryTree(
     const category = indexed.get(assignment.categoryId)
     if (category !== undefined) categoryBySession.set(assignment.sessionId, category)
   }
-  // `archived` (the row-verb set) is declared above from the registry-global
-  // archive list; the visibility filter here uses the view's own archive state,
-  // which the browser empties when "show archived" is on.
-  const archivedForVisibility = new Set(view.archivedSessionIds ?? [])
-  const visibleSessions = sessions.filter(item => sessionVisible(item, view.currentSessionId, archivedForVisibility))
+  // A shown archive has its own section. Hoisting a pin must not duplicate it.
+  const archivedForVisibility = view.archivedSessionIds === undefined
+    ? archived : new Set(view.archivedSessionIds)
+  // Exclude hidden drafts and subagents from the order itself. An archived
+  // member still owns a spot when another row is dragged before its restore.
+  const members = sessions.filter(item => sessionVisible(item, view.currentSessionId, archivedForVisibility, 'show'))
+  const visible = (item: SessionSummary): boolean => !archivedForVisibility.has(item.id)
   const unclassified: SessionSummary[] = []
-  for (const item of visibleSessions) {
+  for (const item of members) {
     const category = categoryBySession.get(item.id)
     if (category === undefined) unclassified.push(item)
     else category.sessions.push(item)
   }
 
   const expanded = new Set(view.expandedCategories)
-  const descendants = indexSubagentDescendants(Object.fromEntries(sessions.map(item => [item.id, item])))
+  const descendants = view.descendants ?? indexSubagentDescendants(sessions)
   const query = view.query?.trim().toLowerCase() ?? ''
   const matches = (item: SessionSummary): boolean =>
     query === '' || sessionTitle(item).toLowerCase().includes(query)
+  const inPlace = (item: SessionSummary): boolean =>
+    visible(item) && matches(item) && (!hoistPinned || !pinned.has(item.id))
   // Pinned rows lead whatever list they belong to —the unclassified tail and
   // each category alike —because the Host pin set is a user statement about
   // prominence, not about grouping. A stable partition keeps the rest as-is.
@@ -649,23 +674,21 @@ export function buildCategoryTree(
   }
   const project = (node: IndexedCategory): CategoryNode => {
     const childNodes = node.children.map(project)
-    const directContainsCurrent = node.sessions.some(item => item.id === view.currentSessionId)
+    const directContainsCurrent = node.sessions.some(item => item.id === view.currentSessionId && visible(item))
     const containsCurrent = directContainsCurrent || childNodes.some(child => child.containsCurrent)
     const isExpanded = expanded.has(node.category.id)
       || (containsCurrent && view.expandedCategoryState?.[node.category.id] !== false)
-    const sessionCount = node.sessions.length + childNodes.reduce((count, child) => count + child.sessionCount, 0)
-    // Stored manual order first, pin partition second: the pin lead is a stable
-    // partition, so it keeps whatever order `ordered` already has.
-    const ordered = applyCategoryOrder(node.category.id, node.sessions.filter(item =>
-      matches(item) && (!hoistPinned || !pinned.has(item.id))))
+    const sessionCount = node.sessions.filter(visible).length
+      + childNodes.reduce((count, child) => count + child.sessionCount, 0)
+    const ordered = isExpanded ? applyCategoryOrder(node.category.id, node.sessions) : []
     return {
       id: node.category.id,
       title: node.category.title,
       expanded: isExpanded,
       containsCurrent,
       sessionCount,
-      sessions: isExpanded ? pinLead(ordered).map(item => sessionNode(item, descendants, pinned, archived)) : [],
-      orderedSessionIds: isExpanded ? ordered.map(item => item.id) : [],
+      sessions: pinLead(ordered.filter(inPlace)).map(item => sessionNode(item, descendants, pinned, archived)),
+      orderedSessionIds: ordered.map(item => item.id),
       children: isExpanded ? childNodes : [],
     }
   }
@@ -673,11 +696,10 @@ export function buildCategoryTree(
   // Pinned Sessions leave their category and the unclassified tail entirely:
   // they render as one global section above every category, so a pin is a
   // statement about the whole list, not about one group.
-  const pinnedVisible = hoistPinned ? sessions.filter(item => pinned.has(item.id) && matches(item)) : []
+  const pinnedVisible = hoistPinned ? members.filter(item => visible(item) && pinned.has(item.id) && matches(item)) : []
   return {
     categories: roots.map(project),
-    unclassifiedSessions: unclassified
-      .filter(item => matches(item) && (!hoistPinned || !pinned.has(item.id)))
+    unclassifiedSessions: pinLead(unclassified.filter(inPlace))
       .map(item => sessionNode(item, descendants, pinned, archived)),
     pinnedSessions: pinnedVisible.map(item => sessionNode(item, descendants, pinned, archived)),
   }
@@ -686,9 +708,9 @@ export function buildCategoryTree(
 /**
  * Derive the workspace browser groups with every session as a top-level row.
  *
- * Every group shows; sessions populate under expanded groups in the selected
- * local order. Blank sessions are excluded except for the selected
- * provisional New Session row; archived sessions are excluded everywhere.
+ * Expanded workspaces use their local order and show only the selected
+ * provisional New Session row among blanks. Archived sessions appear in
+ * their own section when the filter includes them.
  * Content search lives outside this derivation
  * (see {@link deriveSearchResults}).
  * @param list - sessions list snapshot (`current` feeds containsCurrent).
@@ -704,9 +726,8 @@ export function deriveGroups(
   view: TreeView,
   pinnedSessionIds: readonly SessionId[] = [],
   /**
-   * Row-verb archive set, separate from the visibility filter: the browser
-   * empties the visibility set while "show archived" is on, but every row it
-   * then reveals must still know its own archive state to label the menu.
+   * Full archive membership for the archive section and each row's menu.
+   * Workspace rows still exclude these sessions when the section is shown.
    */
   verbSessionIds: readonly SessionId[] = archivedSessionIds,
   /** Official-parity three-state filter; view.archivedFilter is the primary source. */
@@ -716,22 +737,23 @@ export function deriveGroups(
   const verbArchived = new Set(verbSessionIds)
   const pinned = new Set(pinnedSessionIds)
   const expandedGroups = new Set(view.expandedGroups)
-  const descendants = indexSubagentDescendants(list.byId)
-  const currentGroup = currentSessionId(list) === undefined
+  const descendants = view.descendants ?? runningChildren(list)
+  const current = currentSessionId(list)
+  const currentGroup = current === undefined
     ? undefined
-    : (workspaces.find(w => w.sessionIds.includes(currentSessionId(list) as SessionId))?.workspaceId as string | undefined)
-        ?? UNGROUPED_KEY
+    : verbArchived.has(current)
+      ? ARCHIVED_KEY
+      : workspaces.find(w => w.sessionIds.includes(current))?.workspaceId ?? UNGROUPED_KEY
   const groups: GroupNode[] = []
   // "Only archived" suppresses every workspace group: the archive section is
-  // all that renders, official-parity with 仅显示已归档. The explicit
-  // parameter wins when the caller passes one; the view field is the default.
+  // all that renders, official-parity with 仅显示已归档.
   const effectiveFilter = view.archivedFilter ?? archivedFilter
   const onlyArchived = effectiveFilter === 'only'
   // Nested mode measures each Workspace against the others' paths.
   const parents = view.nestWorkspaces === true ? workspaceTreeParents(workspaces) : undefined
   const depths = parents === undefined ? undefined : workspaceTreeDepth(workspaces)
   if (!onlyArchived) {
-    for (const g of groupByWorkspace(list, workspaces, archived, view.ungroupedOrder, pinned)) {
+    for (const g of groupByWorkspace(list, current, workspaces, archived, view.ungroupedOrder, pinned)) {
       const expanded = expandedGroups.has(g.key)
       const workspaceKey = g.workspaceId === undefined ? undefined : g.workspaceId as string
       const depth = depths !== undefined && workspaceKey !== undefined
@@ -807,20 +829,16 @@ export function deriveFlat(
    * Official-parity three-state filter: default excludes archived rows, show
    * includes them, only reduces the list to them.
    */
-  archivedFilter: 'default' | 'show' | 'only' = 'default',
+  archivedFilter: ArchivedFilter = 'default',
 ): SessionNode[] {
   const verbArchived = new Set(verbSessionIds)
   const pinned = new Set(pinnedSessionIds)
-  const descendants = indexSubagentDescendants(list.byId)
+  const descendants = runningChildren(list)
   const rows: SessionSummary[] = []
+  const current = currentSessionId(list)
   for (const id of list.ids) {
     const s = list.byId[id]
-    if (s === undefined || s.origin === 'subagent') continue
-    if (!s.blank || s.id === currentSessionId(list)) {
-      const isArchived = verbArchived.has(s.id)
-      if (archivedFilter === 'only' && !isArchived) continue
-      if (archivedFilter !== 'show' && archivedFilter !== 'only' && isArchived) continue
-    }
+    if (s === undefined || !sessionVisible(s, current, verbArchived, archivedFilter)) continue
     rows.push(s)
   }
   rows.sort(byRecency)
@@ -848,9 +866,11 @@ export interface RelativeTime {
  * @param list - session metadata authority.
  * @param workspaces - Workspace membership and display labels.
  * @param query - caller text; surrounding whitespace is ignored.
- * @param archivedSessionIds - registry-global archive set (members never match).
+ * @param archivedSessionIds - registry-global archive set, before filtering.
  * @param content - ranked Host content-search page.
  * @param limit - protocol-owned maximum merged row count.
+ * @param pinnedSessionIds - pins are marked without changing search rank.
+ * @param archivedFilter - same scope as the source list, applied before slicing.
  * @returns bounded deduplicated flat rows and a refine-query hint bit.
  */
 export function deriveSearchResults(
@@ -861,12 +881,13 @@ export function deriveSearchResults(
   content: { items: readonly SessionSearchResultItem[]; hasMore: boolean },
   limit: number,
   pinnedSessionIds: readonly SessionId[] = [],
+  archivedFilter: ArchivedFilter = 'default',
 ): SearchResultSet {
   const pinned = new Set(pinnedSessionIds)
   const q = query.trim().toLowerCase()
   if (q === '') return { items: [], hasMore: false }
   const archived = new Set(archivedSessionIds)
-  const descendants = indexSubagentDescendants(list.byId)
+  const descendants = runningChildren(list)
 
   const workspaceBySession = new Map<SessionId, string>()
   for (const workspace of workspaces) {
@@ -886,7 +907,7 @@ export function deriveSearchResults(
     const summary = list.byId[id]
     // Blank placeholders never match a query (their canonical title displays
     // localized, so matching it would tie search to one language).
-    if (summary === undefined || summary.blank || !sessionVisible(summary, currentSessionId(list), archived)) continue
+    if (summary === undefined || !sessionVisible(summary, undefined, archived, archivedFilter)) continue
     if (
       sessionTitle(summary).toLowerCase().includes(q)
       || labelOf(summary).toLowerCase().includes(q)
@@ -906,7 +927,7 @@ export function deriveSearchResults(
   for (const summary of local) include(summary)
   for (const item of content.items) {
     const summary = list.byId[item.sessionId]
-    if (summary !== undefined && !summary.blank && sessionVisible(summary, currentSessionId(list), archived)) include(summary)
+    if (summary !== undefined && sessionVisible(summary, undefined, archived, archivedFilter)) include(summary)
   }
 
   return {
@@ -919,6 +940,7 @@ export function deriveSearchResults(
         running: summary.running,
         runningSubagentCount: descendants.get(summary.id)?.runningCount ?? 0,
         ...(pinned.has(summary.id) ? { pinned: true } : {}),
+        ...(archived.has(summary.id) ? { archived: true } : {}),
         ...(summary.pendingInteraction === undefined
           ? {}
           : { pendingInteraction: summary.pendingInteraction }),

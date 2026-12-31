@@ -11,7 +11,7 @@ import type {
   SessionCategoryOperationId, SessionCategorySnapshot,
 } from '@deepseek-ai/dsh-session-categories/types'
 import type {} from '@deepseek-ai/dsh-session-categories/remote'
-import type { RecycledBatchSummary, TranscriptMessage, TrashedSessionSummary } from './contract/slots.ts'
+import type { RecycledBatchSummary, TranscriptMessage, TrashedSessionSummary, UndoDeleteOutcome } from './contract/slots.ts'
 
 /** Generated Session categories Remote methods used by the client controller. */
 export type SessionCategoriesRemote = TypertClientRemote['sessionCategories']
@@ -73,9 +73,8 @@ function errorMessage(result: SessionCategoriesActionFailure): string {
   return 'message' in result.error ? result.error.message : result.error.code
 }
 
-function sameSnapshot(left: SessionCategorySnapshot | undefined, right: SessionCategorySnapshot): boolean {
+function sameContents(left: SessionCategorySnapshot, right: SessionCategorySnapshot): boolean {
   if (left === right) return true
-  if (left === undefined || left.revision !== right.revision) return false
   if (left.categories.length !== right.categories.length || left.assignments.length !== right.assignments.length) return false
   return left.categories.every((category, index) => {
     const other = right.categories[index]
@@ -95,6 +94,9 @@ function isRefreshMessage(value: unknown): value is { type: 'refresh'; workspace
 /** Stable observable and serialized Remote client for all loaded Workspaces. */
 export class SessionCategoriesController implements HostObservable<SessionCategoriesView> {
   private view = INITIAL_VIEW
+  // The Host projects one global document into multiple Workspace snapshots.
+  // A newer revision tells us which snapshots need reading, never what they contain.
+  private latestRevision = 0
   private readonly listeners = new Set<() => void>()
   private readonly loads = new Map<WorkspaceId, Promise<SessionCategoriesActionResult>>()
   private operationTail: Promise<void> = Promise.resolve()
@@ -315,18 +317,18 @@ export class SessionCategoriesController implements HostObservable<SessionCatego
   }
 
   /**
-   * Put the most recently deleted batch back.
+   * Restore a specific batch, or the most recent batch for legacy callers.
    *
    * @returns the restored ids plus any entry that could not return.
    */
-  async undoDeleteSession(): Promise<
-    | { ok: true; value: { restored: readonly SessionId[]; failed: readonly { sessionId: SessionId; reason: string }[] } }
+  async undoDeleteSession(batchId?: string): Promise<
+    | { ok: true; value: UndoDeleteOutcome }
     | { ok: false; error: { code: string } }
   > {
     if (this.disposed) return { ok: false, error: { code: 'disposed' } }
     let carried
     try {
-      carried = await this.remote.undoDeleteSessions({})
+      carried = await this.remote.undoDeleteSessions(batchId === undefined ? {} : { batchId })
     } catch {
       return { ok: false, error: { code: 'route-failed' } }
     }
@@ -373,19 +375,17 @@ export class SessionCategoriesController implements HostObservable<SessionCatego
    * Session actually contains before it is deleted.
    * @param sessionId - the stored Session to read.
    * @param limit - newest messages to keep.
-   * @returns the message rows, or an empty list when the log is gone.
+   * @returns the message rows. A failed request must not look like an empty transcript.
    */
-  async readTranscript(sessionId: SessionId, limit = 200): Promise<readonly TranscriptMessage[]> {
-    if (this.disposed) return []
-    let carried
-    try {
-      carried = await this.remote.readTranscript({ sessionId, limit })
-    } catch {
-      return []
-    }
-    if (!carried.ok) return []
+  async readTranscript(sessionId: string, limit = 200, batchId?: string): Promise<readonly TranscriptMessage[]> {
+    if (this.disposed) throw new Error('disposed')
+    const carried = await this.remote.readTranscript({ sessionId, limit, ...(batchId === undefined ? {} : { batchId }) })
+    if (!carried.ok) throw new Error('route-failed')
     const result = carried.value
-    if (result === undefined || result.ok !== true) return []
+    if (result?.ok !== true || !result.value.found || result.value.sessionId !== sessionId
+      || (batchId !== undefined && (!result.value.trashed || result.value.batchId !== batchId))) {
+      throw new Error('transcript-unavailable')
+    }
     return result.value.messages
       .filter(message => typeof message?.text === 'string')
       .map(message => ({
@@ -401,16 +401,11 @@ export class SessionCategoriesController implements HostObservable<SessionCatego
    * @returns one row per trashed Session, newest batch first.
    */
   async listTrashedSessions(): Promise<readonly TrashedSessionSummary[]> {
-    if (this.disposed) return []
-    let carried
-    try {
-      carried = await this.remote.listTrashedSessions()
-    } catch {
-      return []
-    }
-    if (!carried.ok) return []
+    if (this.disposed) throw new Error('disposed')
+    const carried = await this.remote.listTrashedSessions()
+    if (!carried.ok) throw new Error('route-failed')
     const result = carried.value
-    if (result === undefined || result.ok !== true) return []
+    if (result?.ok !== true) throw new Error('recycle-list-failed')
     return result.value.sessions
       .filter(row => typeof row?.sessionId === 'string')
       .map(row => ({
@@ -488,7 +483,7 @@ export class SessionCategoriesController implements HostObservable<SessionCatego
   }
 
   /** Drop one Session from every loaded snapshot's assignments. */
-  private pruneAssignment(workspaceId: WorkspaceId, sessionId: SessionId): void {
+  private pruneAssignment(workspaceId: string, sessionId: SessionId): void {
     const snapshot = this.view.snapshots[workspaceId]
     if (snapshot === undefined) return
     const assignments = snapshot.assignments.filter(assignment => assignment.sessionId !== sessionId)
@@ -577,14 +572,29 @@ export class SessionCategoriesController implements HostObservable<SessionCatego
     const loaded = await this.ensure(workspaceId)
     if (!loaded.ok) return loaded
     if (this.disposed) return DISPOSED
-    const current = this.view.snapshots[workspaceId]
+    let current = this.view.snapshots[workspaceId]
     if (current === undefined) return { ok: false, error: { code: 'workspace-not-loaded', message: 'workspace is not loaded' } }
+    if (current.revision < this.latestRevision) {
+      const refreshed = await this.refresh(workspaceId)
+      if (!refreshed.ok) return refreshed
+      if (this.disposed) return DISPOSED
+      const fresh = this.view.snapshots[workspaceId]
+      // Only proceed when this Workspace was unchanged. In particular, a
+      // delete confirmed against an older subtree must not archive new members.
+      if (!fresh || fresh.revision < this.latestRevision || !sameContents(current, fresh)) {
+        return { ok: false, error: { code: 'revision-conflict', revision: this.latestRevision } }
+      }
+      current = fresh
+    }
     const carried = await operation(current.revision)
     if (this.disposed) return DISPOSED
     if (!carried.ok) return transportFailure(carried.error, 'session categories mutation failed')
     const result = carried.value
     if (!result.ok) {
-      if (result.error.code === 'revision-conflict') await this.refresh(workspaceId)
+      if (result.error.code === 'revision-conflict') {
+        this.latestRevision = Math.max(this.latestRevision, result.error.revision)
+        await this.refresh(workspaceId)
+      }
       return { ok: false, error: result.error }
     }
     this.commit(workspaceId, result.value)
@@ -601,7 +611,10 @@ export class SessionCategoriesController implements HostObservable<SessionCatego
 
   private commit(workspaceId: WorkspaceId, snapshot: SessionCategorySnapshot): void {
     const current = this.view.snapshots[workspaceId]
-    const snapshots = sameSnapshot(current, snapshot)
+    // A read started before a successful write can finish after it.
+    if (current && current.revision > snapshot.revision) return
+    this.latestRevision = Math.max(this.latestRevision, snapshot.revision)
+    const snapshots = current?.revision === snapshot.revision && sameContents(current, snapshot)
       ? this.view.snapshots
       : Object.freeze({ ...this.view.snapshots, [workspaceId]: Object.freeze(snapshot) })
     this.publish({ status: 'ready', snapshots, error: null })

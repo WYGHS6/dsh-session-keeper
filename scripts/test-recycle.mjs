@@ -10,13 +10,20 @@
  * Run: node scripts/test-recycle.mjs
  */
 import assert from 'node:assert/strict'
-import { mkdtemp, mkdir, readdir, rm, stat, writeFile } from 'node:fs/promises'
+import fs, { mkdtemp, mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { syncBuiltinESMExports } from 'node:module'
+import { mock } from 'node:test'
+import { zstdCompressSync, constants } from 'node:zlib'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
+  createBatchId,
   encodeWorkspacePath,
   listBatches,
   locateSession,
+  persistBatch,
+  readTranscript,
+  recycleArtifacts,
   recycleSessions,
   restoreBatch,
   sweepTrash,
@@ -49,6 +56,31 @@ async function seedSession(dshHome, container, sessionId, bytes = 512) {
 }
 
 const home = await mkdtemp(join(tmpdir(), 'recycle-test-'))
+
+await check('DSH v4 preview preserves both sides of a recycled chat and excludes the parallel stream', async () => {
+  const sessionId = 'session-2ba0ffeb-3d95-4940-82a2-cad967f95cf4'
+  const dir = await seedSession(home, CONTAINER, sessionId)
+  const frame = rows => zstdCompressSync(rows.map(row => JSON.stringify(row)).join('\n') + '\n',
+    { params: { [constants.ZSTD_c_checksumFlag]: 1 } })
+  const reply = { role: 'assistant', content: [{ type: 'text', text: '蓝莓雨伞' }] }
+  const data = Buffer.concat([
+    frame([{ type: 'session', version: 4, id: sessionId }]),
+    frame([{ type: 'user/message', data: { role: 'user', content: [{ type: 'text', text: '测试问题' }] } },
+      { type: 'assistant/message', data: { turn: 1, step: 1, message: reply, stream: [{ text: 'not visible' }] } },
+      { type: 'assistant/message', data: { content: [{ type: 'text', text: '旧版回复' }] } }]),
+  ])
+  await writeFile(join(dir, 'session.v4.jsonl.zstd'), data)
+  const removed = await recycleSessions({ sessionIds: [sessionId] }, home)
+  assert.ok(removed.ok)
+  const preview = await readTranscript(sessionId, 200, home)
+  assert.equal(preview.trashed, true)
+  assert.equal(Object.hasOwn(preview, 'batchId'), false, 'legacy request keeps the original shape')
+  assert.deepEqual(preview.messages.map(m => [m.role, m.text]), [
+    ['user', '测试问题'], ['assistant', '蓝莓雨伞'], ['assistant', '旧版回复'],
+  ])
+  await restoreBatch({ batchId: removed.batch.batchId }, home)
+  await rm(dir, { recursive: true, force: true })
+})
 
 console.log(`synthetic dsh home: ${home}`)
 console.log(`workspace container: ${CONTAINER}\n`)
@@ -84,6 +116,10 @@ await check('the same session resolves under a second container spelling', async
 })
 
 console.log('\ndelete')
+await check('deletes in the same millisecond have distinct batch ids', () => {
+  const stamp = new Date().toISOString()
+  assert.notEqual(createBatchId(stamp), createBatchId(stamp))
+})
 let firstBatch
 await check('deleting moves the log out of the live tree', async () => {
   const result = await recycleSessions({ sessionIds: [S1], workspaceId: 'ws-1', workspacePath: WORKSPACE }, home)
@@ -163,6 +199,92 @@ await check('an occupied origin is reported, not overwritten', async () => {
   assert.deepEqual(await listBatches(home), [])
 })
 
+await check('record-only batches still restore all non-conflicting sessions', async () => {
+  const base = join(home, 'record-only')
+  const occupied = await seedSession(base, CONTAINER, S1)
+  await seedSession(base, CONTAINER, S2)
+  const result = await recycleSessions({ sessionIds: [S1, S2] }, base)
+  await seedSession(base, CONTAINER, S1, 16)
+  const undone = await restoreBatch({ batchId: result.batch.batchId }, base)
+  assert.deepEqual(undone.restored, [S2])
+  assert.deepEqual(undone.failed, [{ sessionId: S1, reason: 'origin-occupied' }])
+  assert.deepEqual((await listBatches(base))[0].entries.map(row => row.sessionId), [S1])
+  assert.equal((await stat(join(occupied, 'session.v4.jsonl.zstd'))).size, 16)
+})
+
+/** Use the same log + artifact manifest produced by the Host. */
+async function seedArtifacts(name) {
+  const base = join(home, name)
+  const log = await seedSession(base, CONTAINER, S1)
+  const { batch } = await recycleSessions({ sessionIds: [S1], scope: 'artifacts' }, base)
+  const dir = join(base, 'trash', batch.batchId)
+  const files = ['first.txt', 'second.txt'].map(displayPath => ({
+    displayPath, path: join(base, displayPath), bytes: 3, ops: 'write',
+  }))
+  for (const file of files) await writeFile(file.path, 'old')
+  batch.artifactEntries = await recycleArtifacts(dir, files)
+  assert.equal(batch.artifactEntries.length, 2)
+  await persistBatch(dir, batch, base)
+  const undo = () => restoreBatch({ batchId: batch.batchId }, base)
+  const stored = join(dir, 'artifacts', Buffer.from('second.txt').toString('base64url'))
+  return { base, log, undo, stored, first: files[0].path, second: files[1].path }
+}
+
+await check('an occupied artifact keeps the original log and all attachments retryable', async () => {
+  const { base, log, undo, stored, first, second } = await seedArtifacts('artifact-conflict')
+  await writeFile(second, 'new')
+  const blocked = await undo()
+  assert.deepEqual(blocked.failed, [{ sessionId: S1, reason: 'artifact-origin-occupied' }])
+  assert.deepEqual(blocked.restored, [])
+  assert.equal(await readFile(second, 'utf8'), 'new')
+  assert.equal(await readFile(stored, 'utf8'), 'old')
+  assert.equal((await listBatches(base))[0].artifactEntries.length, 2)
+  await assert.rejects(stat(log), { code: 'ENOENT' })
+  await assert.rejects(stat(first), { code: 'ENOENT' })
+  await rename(second, second + '.new')
+  assert.deepEqual((await undo()).restored, [S1])
+  assert.equal(await readFile(second, 'utf8'), 'old')
+  assert.equal(await readFile(first, 'utf8'), 'old')
+  assert.deepEqual(await listBatches(base), [])
+})
+
+await check('a log conflict leaves all artifacts in the bin', async () => {
+  const { base, log, undo, first, second } = await seedArtifacts('log-conflict')
+  await seedSession(base, CONTAINER, S1, 16)
+  assert.deepEqual((await undo()).failed, [{ sessionId: S1, reason: 'origin-occupied' }])
+  await assert.rejects(stat(first), { code: 'ENOENT' })
+  await assert.rejects(stat(second), { code: 'ENOENT' })
+  await rename(log, log + '.new')
+  assert.deepEqual((await undo()).restored, [S1])
+  assert.equal(await readFile(first, 'utf8'), 'old')
+})
+
+await check('a file created during restore survives and retry skips completed files', async () => {
+  const { base, undo, first, second, stored } = await seedArtifacts('late-conflict')
+  const copy = fs.copyFile
+  const race = mock.method(fs, 'copyFile', async (source, dest, flags) => {
+    if (dest === second) await writeFile(dest, 'new')
+    return copy(source, dest, flags)
+  })
+  syncBuiltinESMExports()
+  try {
+    assert.deepEqual((await undo()).failed, [{ sessionId: S1, reason: 'artifact-origin-occupied' }])
+  } finally {
+    race.mock.restore()
+    syncBuiltinESMExports()
+  }
+  assert.equal(await readFile(first, 'utf8'), 'old')
+  assert.equal(await readFile(second, 'utf8'), 'new')
+  assert.equal(await readFile(stored, 'utf8'), 'old')
+  assert.deepEqual((await listBatches(base))[0].artifactEntries.map(file => file.origin), [second])
+  await writeFile(first, 'edited after the partial restore')
+  await rename(second, second + '.new')
+  assert.deepEqual((await undo()).restored, [S1])
+  assert.equal(await readFile(first, 'utf8'), 'edited after the partial restore')
+  assert.equal(await readFile(second, 'utf8'), 'old')
+  assert.deepEqual(await listBatches(base), [])
+})
+
 console.log('\nretention')
 await check('a batch older than the age limit is swept', async () => {
   const S4 = 'session-55555555-5555-5555-5555-555555555555'
@@ -193,12 +315,172 @@ await check('the batch-count limit keeps only the newest', async () => {
 })
 
 console.log('\nrobustness')
+await check('a failed manifest rewrite leaves the old batch readable and retryable', async () => {
+  const base = join(home, 'failed-write')
+  await seedSession(base, CONTAINER, S1)
+  const { batch } = await recycleSessions({ sessionIds: [S1] }, base)
+  const dir = join(base, 'trash', batch.batchId)
+  const original = await readFile(join(dir, 'manifest.json'), 'utf8')
+  const changed = { ...batch, wasPinned: [S1] }
+  const write = fs.writeFile
+  const failure = mock.method(fs, 'writeFile', async (file, data, options) => {
+    await write(file, data.slice(0, 10), options)
+    throw Object.assign(new Error('simulated short write'), { code: 'ENOSPC' })
+  })
+  syncBuiltinESMExports()
+  try {
+    await assert.rejects(persistBatch(dir, changed, base), { code: 'ENOSPC' })
+  } finally {
+    failure.mock.restore()
+    syncBuiltinESMExports()
+  }
+  assert.equal(await readFile(join(dir, 'manifest.json'), 'utf8'), original)
+  assert.equal((await readdir(dir)).some(name => name.endsWith('.tmp')), false)
+  assert.deepEqual(await listBatches(base), [batch])
+  await persistBatch(dir, changed, base)
+  assert.deepEqual(await listBatches(base), [changed])
+})
+await check('wrong-folder and malformed JSON objects cannot hide or impersonate a valid batch', async () => {
+  const base = join(home, 'mixed-batches')
+  await seedSession(base, CONTAINER, S1)
+  const { batch } = await recycleSessions({ sessionIds: [S1] }, base)
+  for (const [name, data] of Object.entries({
+    wrong: batch,
+    empty: null,
+    nodate: { ...batch, batchId: 'nodate', deletedAt: null },
+    badentry: { ...batch, batchId: 'badentry', entries: [null] },
+    missing: { ...batch, batchId: 'missing', entries: [{}] },
+    badartifacts: { ...batch, batchId: 'badartifacts', artifactEntries: [{}] },
+  })) {
+    const dir = join(base, 'trash', name)
+    await mkdir(dir)
+    await writeFile(join(dir, 'manifest.json'), JSON.stringify(data))
+  }
+  assert.deepEqual(await listBatches(base), [batch])
+  assert.deepEqual((await restoreBatch({}, base)).restored, [S1])
+  assert.deepEqual(await listBatches(base), [])
+})
 await check('a corrupt manifest does not hide readable batches', async () => {
   const dir = join(home, 'trash', 'broken-batch')
   await mkdir(dir, { recursive: true })
   await writeFile(join(dir, 'manifest.json'), '{ this is not json', 'utf8')
   const batches = await listBatches(home)
   assert.equal(batches.length, 1, 'the one good batch must still be reported')
+})
+await check('older batch preview never falls through to a newer or live copy of the same id', async () => {
+  const isolated = join(home, 'repeated-id')
+  const writeCopy = async text => {
+    const dir = join(isolated, 'sessions', CONTAINER, S1)
+    await mkdir(dir, { recursive: true })
+    await writeFile(join(dir, 'session.v4.jsonl'), JSON.stringify({
+      type: 'user/message', data: { content: [{ type: 'text', text }] },
+    }) + '\n')
+  }
+  await writeCopy('first version')
+  const first = await recycleSessions({ sessionIds: [S1] }, isolated)
+  await writeCopy('second version')
+  const second = await recycleSessions({ sessionIds: [S1] }, isolated)
+  await writeCopy('live version')
+  const preview = batchId => readTranscript(S1, 200, isolated, batchId)
+  const original = await preview(first.batch.batchId)
+  assert.equal(original.batchId, first.batch.batchId)
+  assert.equal(original.messages[0].text, 'first version')
+  assert.equal((await preview(second.batch.batchId)).messages[0].text, 'second version')
+  assert.equal((await preview()).messages[0].text, 'live version')
+  for (const missing of ['', 'missing-batch', '../' + first.batch.batchId]) {
+    const report = await preview(missing)
+    assert.equal(report.found, false)
+    assert.deepEqual(report.messages, [])
+  }
+  const absent = await readTranscript(S2, 200, isolated, first.batch.batchId)
+  assert.equal(absent.found, false)
+  assert.equal(Object.hasOwn(absent, 'batchId'), false)
+})
+await check('a missing or unreadable log never looks like a successfully opened blank chat', async () => {
+  const base = join(home, 'missing-preview')
+  await seedSession(base, CONTAINER, S1)
+  const { batch } = await recycleSessions({ sessionIds: [S1] }, base)
+  const dir = join(base, 'trash', batch.batchId, CONTAINER, S1)
+  const preview = () => readTranscript(S1, 200, base, batch.batchId)
+  await rename(join(dir, 'session.v4.jsonl.zstd'), join(dir, 'missing.log'))
+  assert.equal((await preview()).found, false)
+  // A directory with the expected name makes readFile fail even as admin.
+  await mkdir(join(dir, 'session.v4.jsonl'))
+  assert.equal((await preview()).found, false)
+})
+await check('plain JSONL distinguishes empty, metadata only, malformed, and legacy conversation records', async () => {
+  const base = join(home, 'plain-preview')
+  const dir = join(base, 'sessions', CONTAINER, S1)
+  await mkdir(dir, { recursive: true })
+  const file = join(dir, 'session.jsonl')
+  const preview = async text => {
+    await writeFile(file, text)
+    return readTranscript(S1, 200, base)
+  }
+  for (const text of ['', '  \r\n', JSON.stringify({ type: 'session', version: 3 })]) {
+    const report = await preview(text)
+    assert.equal(report.found, true)
+    assert.deepEqual(report.messages, [])
+  }
+  assert.equal((await preview('null\n{broken')).found, false)
+  const report = await preview('null\n' + JSON.stringify({ type: 'assistant/message', data: { content: 'old reply' } }))
+  assert.equal(report.messages[0].text, 'old reply')
+})
+await check('damaged zstd frames do not masquerade as empty or discard surviving messages', async () => {
+  const base = join(home, 'damaged-preview')
+  await seedSession(base, CONTAINER, S1)
+  const { batch } = await recycleSessions({ sessionIds: [S1] }, base)
+  const file = join(base, 'trash', batch.batchId, CONTAINER, S1, 'session.v4.jsonl.zstd')
+  const preview = async bytes => {
+    await writeFile(file, bytes)
+    return readTranscript(S1, 200, base, batch.batchId)
+  }
+  const blank = await preview(zstdCompressSync(''))
+  assert.equal(blank.found, true)
+  assert.equal(blank.batchId, batch.batchId)
+  assert.deepEqual(blank.messages, [])
+  const torn = zstdCompressSync('incomplete').subarray(0, -3)
+  const metadata = zstdCompressSync(JSON.stringify({ type: 'session' }) + '\n')
+  for (const bytes of [Buffer.from('not a zstd frame'), torn, Buffer.concat([metadata, torn])]) {
+    const report = await preview(bytes)
+    assert.equal(report.found, false)
+    assert.equal(Object.hasOwn(report, 'batchId'), false)
+  }
+  const valid = zstdCompressSync(JSON.stringify({ type: 'user/message', data: { content: 'recoverable' } }) + '\n')
+  const partial = await preview(Buffer.concat([valid, torn]))
+  assert.equal(partial.found, true)
+  assert.equal(partial.batchId, batch.batchId)
+  assert.equal(partial.messages[0].text, 'recoverable')
+})
+await check('bounded previews preserve chronological order and count older messages and tools', async () => {
+  const isolated = join(home, 'bounded-preview')
+  const dir = join(isolated, 'sessions', CONTAINER, S1)
+  await mkdir(dir, { recursive: true })
+  const rows = ['', '{bad json', JSON.stringify({ type: 'tool/call' })]
+  for (let index = 0; index < 1001; index++) {
+    rows.push(JSON.stringify({
+      type: index % 2 === 0 ? 'user/message' : 'assistant/message',
+      data: { content: [{ type: 'text', text: String(index) }] }, time: index,
+    }))
+    if (index === 999) rows.push('', JSON.stringify({ type: 'tool/call' }), 'broken')
+  }
+  // Deliberately omit the final newline, as in a log still being appended.
+  await writeFile(join(dir, 'session.v4.jsonl'), rows.join('\r\n'))
+  const result = await recycleSessions({ sessionIds: [S1] }, isolated)
+  assert.equal(result.ok, true)
+  const preview = limit => readTranscript(S1, limit, isolated, result.batch.batchId)
+  const tail = await preview(3)
+  assert.equal(tail.trashed, true)
+  assert.equal(tail.total, 1001)
+  assert.equal(tail.toolCalls, 2)
+  assert.deepEqual(tail.messages.map(row => [row.role, row.text, row.time]), [
+    ['user', '998', 998], ['assistant', '999', 999], ['user', '1000', 1000],
+  ])
+  const all = await preview(0)
+  assert.equal(all.messages.length, 1001)
+  assert.equal(all.messages[0].text, '0')
+  assert.deepEqual(all.messages.slice(-3), tail.messages)
+  assert.deepEqual((await preview(1.5)).messages, tail.messages.slice(-1))
 })
 await check('a missing sessions root is handled without throwing', async () => {
   const bare = await mkdtemp(join(tmpdir(), 'recycle-bare-'))

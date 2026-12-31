@@ -1,6 +1,6 @@
 /**
  * Durable document validation and storage-domain declaration for Session categories.
- * @module dsh-session-categories/src/spec
+ * @module @deepseek-ai/dsh-session-categories/src/spec
  */
 import { z } from 'zod';
 import type { SessionCategoryDocument } from './types.ts';
@@ -22,4 +22,3 @@ export declare const sessionCategoriesDomainSpec: {
     };
     tables: {};
 };
-//# sourceMappingURL=spec.d.ts.map

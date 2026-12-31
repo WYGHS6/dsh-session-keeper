@@ -18,7 +18,7 @@
  * Session repeated the batch's identity on every line and hid the only two verbs
  * that actually act on it.
  */
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import {
   Button, IconArchiveOutlineRegular, IconCopyOutlineRegular, IconRefreshOutlineRegular,
@@ -29,6 +29,8 @@ import type {
   UndoDeleteOutcome, WorkspaceBrowserProps,
 } from './contract/slots.ts'
 import { logEntries, subscribeLog, type PluginLogEntry } from './diagnostics.ts'
+import { binDate, filterBinBatches } from './binSearch.ts'
+import { restoreError, restoreFeedback } from './restoreFeedback.ts'
 import css from './SessionManagerSettings.module.css'
 
 type T = WorkspaceBrowserProps['t']
@@ -36,9 +38,9 @@ type T = WorkspaceBrowserProps['t']
 /** Recycle verbs every entry point injects (settings tab and footer dialog). */
 export interface SessionManagerSettingsInjected {
   listRecycledSessions: () => Promise<readonly RecycledBatchSummary[]>
-  undoDeleteSession: () => Promise<UndoDeleteOutcome>
+  undoDeleteSession: (batchId?: string) => Promise<UndoDeleteOutcome>
   listTrashedSessions: () => Promise<readonly TrashedSessionSummary[]>
-  readTranscript: (sessionId: string) => Promise<readonly TranscriptMessage[]>
+  readTranscript: (sessionId: string, batchId?: string) => Promise<readonly TranscriptMessage[]>
   purgeBatch: (batchId: string) => Promise<PurgeBatchOutcome>
   sweepTrash: (maxBatches?: number, maxAgeDays?: number) => Promise<SweepTrashOutcome>
 }
@@ -80,6 +82,8 @@ function Feature({ icon, title, body }: { icon: ReactNode; title: string; body: 
 interface BatchGroup {
   batchId: string
   deletedAt: string
+  displayTime: string
+  localDay: string
   rows: readonly TrashedSessionSummary[]
   bytes: number
 }
@@ -104,14 +108,20 @@ function groupByBatch(rows: readonly TrashedSessionSummary[]): readonly BatchGro
       existing.bytes += row.bytes
     }
   }
-  return [...groups.entries()].map(([batchId, group]) => ({ batchId, ...group }))
+  return [...groups.entries()].map(([batchId, group]) => ({ batchId, ...group, ...binDate(group.deletedAt) }))
 }
 
 export function SessionManagerSettings({
-  t, listRecycledSessions, undoDeleteSession, listTrashedSessions, readTranscript, purgeBatch, sweepTrash,
+  t, undoDeleteSession, listTrashedSessions, readTranscript, purgeBatch, sweepTrash,
 }: Props) {
-  const [batches, setBatches] = useState<readonly RecycledBatchSummary[] | null>(null)
+  const [loadFailed, setLoadFailed] = useState(false)
+  const [restoring, setRestoring] = useState<string | null>(null)
+  const reloadVersion = useRef(0)
+  const previewVersion = useRef(0)
+  const [previewFailed, setPreviewFailed] = useState(false)
   const [trashed, setTrashed] = useState<readonly TrashedSessionSummary[] | null>(null)
+  const [query, setQuery] = useState('')
+  const searchInput = useRef<HTMLInputElement>(null)
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -125,49 +135,81 @@ export function SessionManagerSettings({
   /** Set while the confirm on screen is the "erase the whole bin" one. */
   const [purgeAllQueued, setPurgeAllQueued] = useState(false)
   const [purgeAll, setPurgeAll] = useState<{ batches: number; rows: number } | null>(null)
+  const [sweepQueued, setSweepQueued] = useState(false)
 
   useEffect(() => subscribeLog(() => { setEntries(logEntries()) }), [])
 
+  const closePreview = () => {
+    previewVersion.current++
+    setOpenSession(null)
+    setTranscript(null)
+    setPreviewFailed(false)
+  }
+
+  const changeFilter = (value: string) => {
+    if (openSession !== null) closePreview()
+    setQuery(value)
+  }
+
   const reload = async () => {
+    const version = ++reloadVersion.current
     setBusy(true)
-    setError(null)
+    setLoadFailed(false)
+    closePreview()
     try {
-      const [nextBatches, nextTrashed] = await Promise.all([listRecycledSessions(), listTrashedSessions()])
-      setBatches(nextBatches)
-      setTrashed(nextTrashed)
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : String(reason))
+      // Each row already carries its batch, timestamp and size. One snapshot
+      // avoids racing a second listing when another window restores a batch.
+      const rows = await listTrashedSessions()
+      if (version === reloadVersion.current) {
+        setTrashed(rows)
+        if (rows.length === 0) setQuery('')
+      }
+    } catch {
+      if (version === reloadVersion.current) {
+        setLoadFailed(true)
+        setTrashed(null)
+      }
     } finally {
-      setBusy(false)
+      if (version === reloadVersion.current) setBusy(false)
     }
   }
 
-  useEffect(() => { void reload() }, [])
+  useEffect(() => {
+    void reload()
+    return () => { reloadVersion.current++; previewVersion.current++ }
+  }, [])
 
-  const undo = async () => {
+  const undo = async (batchId: string) => {
+    if (busy || !batchId) return
     setBusy(true)
+    setRestoring(batchId)
     setError(null)
     setMessage(null)
     try {
-      const outcome = await undoDeleteSession()
-      setMessage(t('settings.recycle.undoDone', { n: outcome.restored.length }))
-      // A collapsed transcript belongs to a batch that no longer exists.
-      setOpenSession(null)
-      setTranscript(null)
-      await reload()
+      const outcome = await undoDeleteSession(batchId)
+      const feedback = restoreFeedback(outcome, t)
+      if (outcome.failed.length > 0) setError(feedback)
+      else setMessage(feedback)
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : String(reason))
+      setError(restoreError(reason, t))
     } finally {
-      setBusy(false)
+      setRestoring(null)
+      await reload()
     }
   }
 
-  const openTranscript = async (sessionId: string) => {
-    if (openSession === sessionId) { setOpenSession(null); setTranscript(null); return }
-    setOpenSession(sessionId)
+  const openTranscript = async (rowKey: string, sessionId: string, batchId: string) => {
+    if (openSession === rowKey) { closePreview(); return }
+    const version = ++previewVersion.current
+    setOpenSession(rowKey)
+    setPreviewFailed(false)
     setTranscript(null)
-    const rows = await readTranscript(sessionId)
-    setTranscript(rows)
+    try {
+      const rows = await readTranscript(sessionId, batchId)
+      if (version === previewVersion.current) setTranscript(rows)
+    } catch {
+      if (version === previewVersion.current) setPreviewFailed(true)
+    }
   }
 
   const askPurge = (group: BatchGroup) => {
@@ -188,7 +230,7 @@ export function SessionManagerSettings({
    * success — so a row deleted meanwhile simply reports as already gone.
    */
   const askPurgeAll = () => {
-    if (groups === null || groups.length === 0) return
+    if (filtering || groups === null || groups.length === 0) return
     setError(null)
     setMessage(null)
     setPurgeAcknowledged(false)
@@ -197,6 +239,14 @@ export function SessionManagerSettings({
   }
 
   const confirmPurge = async () => {
+    if (!purgeAcknowledged || busy) return
+    if (filtering && (sweepQueued || purgeAllQueued)) return
+    if (sweepQueued) {
+      setSweepQueued(false)
+      setPurgeAcknowledged(false)
+      await sweep()
+      return
+    }
     if (purgeAllQueued) {
       setPurgeAll(null)
       setPurgeAllQueued(false)
@@ -220,8 +270,6 @@ export function SessionManagerSettings({
           }
         }
         setMessage(t('settings.recycle.purgeAllDone', { batches: erasedBatches, bytes: formatBytes(reclaimed) }))
-        setOpenSession(null)
-        setTranscript(null)
         await reload()
       } finally {
         setBusy(false)
@@ -239,8 +287,6 @@ export function SessionManagerSettings({
     try {
       const outcome = await purgeBatch(target.batchId)
       setMessage(t('settings.recycle.purgeDone', { n: target.rows.length, bytes: formatBytes(outcome.reclaimedBytes) }))
-      setOpenSession(null)
-      setTranscript(null)
       await reload()
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason))
@@ -256,8 +302,6 @@ export function SessionManagerSettings({
     try {
       const outcome = await sweepTrash(SWEEP_KEEP_BATCHES, SWEEP_KEEP_DAYS)
       setMessage(t('settings.recycle.sweepDone', { n: outcome.removedBatchIds.length, bytes: formatBytes(outcome.reclaimedBytes) }))
-      setOpenSession(null)
-      setTranscript(null)
       await reload()
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason))
@@ -282,31 +326,34 @@ export function SessionManagerSettings({
     }
   }
 
-  const groups = trashed === null ? null : groupByBatch(trashed)
+  const groups = useMemo(() => trashed === null ? null : groupByBatch(trashed), [trashed])
+  const { visibleGroups, matchingIds, filtering } = useMemo(
+    () => filterBinBatches(groups ?? [], query), [groups, query],
+  )
+  const totalBytes = groups?.reduce((sum, group) => sum + group.bytes, 0) ?? 0
 
   return (
     <div className={css.root}>
       <section className={css.section}>
-        <h2 className={css.sectionTitle}>{t('settings.overview.title')}</h2>
-        <p className={css.lead}>{t('settings.overview.lead')}</p>
-        <ul className={css.featureList}>
-          <Feature icon={<IconArchiveOutlineRegular size={18} />}
-            title={t('settings.overview.category.title')} body={t('settings.overview.category.body')} />
-          <Feature icon={<IconArchiveOutlineRegular size={18} />}
-            title={t('settings.overview.archive.title')} body={t('settings.overview.archive.body')} />
-          <Feature icon={<IconArchiveOutlineRegular size={18} />}
-            title={t('settings.overview.delete.title')} body={t('settings.overview.delete.body')} />
-        </ul>
-      </section>
-
-      <section className={css.section}>
-        <h2 className={css.sectionTitle}>{t('settings.recycle.title')}</h2>
+        <div className={css.binHeader}>
+          <h2 className={css.sectionTitle}>{t('settings.recycle.title')}</h2>
+          {groups && groups.length > 0 && (
+            <span className={css.summary}>
+              {t('settings.recycle.summary', { batches: groups.length, n: trashed?.length ?? 0, bytes: formatBytes(totalBytes) })}
+            </span>
+          )}
+          <Button variant="ghost" size="sm" icon={<IconRefreshOutlineRegular size={16} />} disabled={busy}
+            onClick={() => { setError(null); setMessage(null); void reload() }}>
+            {t('settings.recycle.refresh')}
+          </Button>
+        </div>
         <p className={css.lead}>{t('settings.recycle.lead')}</p>
 
         {error !== null && <div className={css.error} role="alert">{error}</div>}
         {message !== null && <div className={css.info} role="status">{message}</div>}
 
-        {groups === null && <div className={css.empty}>{t('settings.recycle.loading')}</div>}
+        {loadFailed && <div className={css.error} role="alert">{t('settings.recycle.loadError')}</div>}
+        {!loadFailed && groups === null && <div className={css.empty} role="status">{t('settings.recycle.loading')}</div>}
         {groups !== null && groups.length === 0 && (
           <div className={css.empty}>
             <div>{t('settings.recycle.empty')}</div>
@@ -315,47 +362,92 @@ export function SessionManagerSettings({
         )}
 
         {groups !== null && groups.length > 0 && (
+          <div>
+            <div className={css.filterBar}>
+              <input ref={searchInput} className={css.filterInput} type="text" role="searchbox"
+                aria-label={t('settings.recycle.filter')} placeholder={t('settings.recycle.filterPlaceholder')}
+                autoComplete="off" spellCheck={false} value={query} readOnly={busy}
+                onChange={event => { changeFilter(event.currentTarget.value) }}
+                onKeyDown={event => {
+                  if (event.key !== 'Escape' || !query || busy || event.nativeEvent.isComposing) return
+                  event.preventDefault()
+                  event.stopPropagation()
+                  changeFilter('')
+                }} />
+              {query && (
+                <Button variant="ghost" size="sm" disabled={busy}
+                  onClick={() => { changeFilter(''); searchInput.current?.focus() }}>
+                  {t('settings.recycle.clearFilter')}
+                </Button>
+              )}
+            </div>
+            <div className={css.filterStatus} role="status">
+              {filtering && (visibleGroups.length > 0
+                ? t('settings.recycle.matches', { n: visibleGroups.length })
+                : t('settings.recycle.noMatches'))}
+            </div>
+          </div>
+        )}
+
+        {visibleGroups.length > 0 && (
           <ul className={css.batchList}>
-            {groups.map(group => (
+            {visibleGroups.map(group => (
               <li key={group.batchId} className={css.batchGroup}>
                 <div className={css.batchHead}>
-                  <span className={css.batchMeta}>
-                    {t('settings.recycle.batch', { n: group.rows.length, bytes: formatBytes(group.bytes) })}
-                  </span>
-                  <span className={css.batchTime}>{group.deletedAt}</span>
-                  <Button variant="outline" icon={<IconTrashOutlineRegular size={16} />} disabled={busy}
-                    aria-label={t('settings.recycle.purgeBatch')}
-                    onClick={() => { askPurge(group) }}>
-                    {t('settings.recycle.purgeBatch')}
-                  </Button>
+                  <div className={css.batchInfo}>
+                    <time className={css.batchMeta} dateTime={group.deletedAt} title={group.batchId}>
+                      {group.displayTime}
+                    </time>
+                    <span className={css.summary}>
+                      {t('settings.recycle.batch', { n: group.rows.length, bytes: formatBytes(group.bytes) })}
+                    </span>
+                  </div>
+                  <div className={css.batchActions}>
+                    <Button variant="outline" size="sm" disabled={busy || !group.rows[0]?.batchId}
+                      onClick={() => { void undo(group.batchId) }}>
+                      {t(restoring === group.batchId ? 'delete.session.restoring' : 'settings.recycle.restoreBatch')}
+                    </Button>
+                    <Button variant="ghost" size="sm" className={css.deleteAction} icon={<IconTrashOutlineRegular size={16} />}
+                      disabled={busy || !group.rows[0]?.batchId} onClick={() => { askPurge(group) }}>
+                      {t('settings.recycle.purgeBatch')}
+                    </Button>
+                  </div>
                 </div>
-                <div className={css.trashMeta}>{group.batchId}</div>
                 <ul className={css.trashList}>
-                  {group.rows.map(row => (
-                    <li key={`${group.batchId}/${row.sessionId}`} className={css.trashRow}>
-                      <div className={css.trashHead}>
-                        <span className={css.trashMeta}>{row.sessionId}</span>
-                        <span className={css.batchTime}>{formatBytes(row.bytes)}</span>
-                        <Button variant="outline" onClick={() => { void openTranscript(row.sessionId) }}>
-                          {openSession === row.sessionId ? t('settings.recycle.hideContent') : t('settings.recycle.viewContent')}
-                        </Button>
-                      </div>
-                      {openSession === row.sessionId && (
-                        <div className={css.transcript}>
-                          {transcript === null && <div className={css.empty}>{t('settings.recycle.contentLoading')}</div>}
-                          {transcript !== null && transcript.length === 0 && (
-                            <div className={css.empty}>{t('settings.recycle.contentEmpty')}</div>
+                  {group.rows.map(row => {
+                    const rowKey = `${group.batchId}/${row.sessionId}`
+                    const expanded = openSession === rowKey
+                    return (
+                      <li key={rowKey} className={css.trashRow}>
+                        <div className={css.trashHead}>
+                          {matchingIds.has(row.sessionId) && (
+                            <span className={css.match}>{t('settings.recycle.matchedSession')}</span>
                           )}
-                          {transcript !== null && transcript.map((item, index) => (
-                            <div key={`${row.sessionId}/${index}`} className={css.message} data-role={item.role}>
-                              <span className={css.messageRole}>{item.role}</span>
-                              <span className={css.messageText}>{item.text}</span>
-                            </div>
-                          ))}
+                          <span className={css.trashMeta} title={row.sessionId}>{row.sessionId}</span>
+                          <span className={css.batchTime}>{formatBytes(row.bytes)}</span>
+                          <Button variant="ghost" size="sm" disabled={busy} aria-expanded={expanded}
+                            onClick={() => { void openTranscript(rowKey, row.sessionId, group.batchId) }}>
+                            {expanded ? t('settings.recycle.hideContent') : t('settings.recycle.viewContent')}
+                          </Button>
                         </div>
-                      )}
-                    </li>
-                  ))}
+                        {expanded && (
+                          <div className={css.transcript}>
+                            {previewFailed && <div className={css.error} role="alert">{t('settings.recycle.contentError')}</div>}
+                            {!previewFailed && transcript === null && <div className={css.empty} role="status">{t('settings.recycle.contentLoading')}</div>}
+                            {transcript !== null && transcript.length === 0 && (
+                              <div className={css.empty}>{t('settings.recycle.contentEmpty')}</div>
+                            )}
+                            {transcript !== null && transcript.map((item, index) => (
+                              <div key={`${row.sessionId}/${index}`} className={css.message} data-role={item.role}>
+                                <span className={css.messageRole}>{t(`settings.recycle.${item.role}` as const)}</span>
+                                <span className={css.messageText}>{item.text}</span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </li>
+                    )
+                  })}
                 </ul>
               </li>
             ))}
@@ -364,15 +456,18 @@ export function SessionManagerSettings({
 
         {groups !== null && groups.length > 0 && (
           <div className={css.actions}>
-            <Button variant="outline" icon={<IconRefreshOutlineRegular size={16} />} disabled={busy}
-              onClick={() => { void undo() }}>
+            <Button variant="outline" size="sm" disabled={busy || filtering || !groups[0]?.rows[0]?.batchId}
+              onClick={() => { void undo(groups[0]!.batchId) }}>
               {t('settings.recycle.undo')}
             </Button>
-            <Button variant="outline" disabled={busy} onClick={() => { void sweep() }}>
-              {t('settings.recycle.sweep', { batches: SWEEP_KEEP_BATCHES, days: SWEEP_KEEP_DAYS })}
+            <Button variant="outline" size="sm" disabled={busy || filtering} onClick={() => {
+              setPurgeAcknowledged(false)
+              setSweepQueued(true)
+            }}>
+              {t('settings.recycle.sweep')}
             </Button>
-            <Button variant="outline" className={css.deleteAction} icon={<IconTrashOutlineRegular size={16} />}
-              disabled={busy} onClick={() => { askPurgeAll() }}>
+            <Button variant="outline" size="sm" className={css.deleteAction} icon={<IconTrashOutlineRegular size={16} />}
+              disabled={busy || filtering} onClick={() => { askPurgeAll() }}>
               {t('settings.recycle.purgeAll')}
             </Button>
           </div>
@@ -403,15 +498,28 @@ export function SessionManagerSettings({
         )}
       </section>
 
-      {/* Erasing is the one thing the bin cannot undo, so both paths through it
-          — one batch, or all of them — are gated behind the same explicit
-          acknowledgement rather than a bare confirm button. */}
+      <details className={css.overview}>
+        <summary>{t('settings.overview.title')}</summary>
+        <p className={css.lead}>{t('settings.overview.lead')}</p>
+        <ul className={css.featureList}>
+          <Feature icon={<IconArchiveOutlineRegular size={18} />}
+            title={t('settings.overview.category.title')} body={t('settings.overview.category.body')} />
+          <Feature icon={<IconArchiveOutlineRegular size={18} />}
+            title={t('settings.overview.archive.title')} body={t('settings.overview.archive.body')} />
+          <Feature icon={<IconArchiveOutlineRegular size={18} />}
+            title={t('settings.overview.delete.title')} body={t('settings.overview.delete.body')} />
+        </ul>
+      </details>
+
+      {/* All irreversible bin operations require explicit acknowledgement. */}
       <RiskConfirmation
-        open={purgeTarget !== null || purgeAll !== null}
-        title={purgeAllQueued && purgeAll !== null
+        open={sweepQueued || purgeTarget !== null || purgeAll !== null}
+        title={sweepQueued ? t('settings.recycle.sweepTitle') : purgeAllQueued && purgeAll !== null
           ? t('settings.recycle.purgeAllTitle')
           : t('settings.recycle.purgeTitle')}
-        description={purgeAllQueued && purgeAll !== null
+        description={sweepQueued ? t('settings.recycle.sweepBody', {
+          batches: SWEEP_KEEP_BATCHES, days: SWEEP_KEEP_DAYS,
+        }) : purgeAllQueued && purgeAll !== null
           ? t('settings.recycle.purgeAllBody', { batches: purgeAll.batches, rows: purgeAll.rows })
           : purgeTarget === null ? '' : t('settings.recycle.purgeBody', {
             n: purgeTarget.rows.length, bytes: formatBytes(purgeTarget.bytes),
@@ -425,6 +533,7 @@ export function SessionManagerSettings({
         acknowledged={purgeAcknowledged}
         onAcknowledgedChange={setPurgeAcknowledged}
         onCancel={() => {
+          setSweepQueued(false)
           setPurgeTarget(null)
           setPurgeAll(null)
           setPurgeAllQueued(false)

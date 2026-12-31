@@ -39,7 +39,7 @@ const pendingCategoryArchiveSchema = z.object({
 })
 
 /** Runtime validator for the complete durable Session category document. */
-export const sessionCategoryDocumentSchema = z.object({
+export const sessionCategoryDocumentSchema: z.ZodType<SessionCategoryDocument> = z.object({
   version: z.literal(1),
   revision: nonNegativeSafeInteger,
   categories: z.array(sessionCategorySchema),
@@ -144,7 +144,7 @@ export const sessionCategoryDocumentSchema = z.object({
     }
     pendingOperations.add(pending.operationId)
   })
-}) as unknown as z.ZodType<SessionCategoryDocument>
+})
 
 /** Storage domain holding the authoritative Session category document. */
 export const sessionCategoriesDomainSpec = defineDomain({

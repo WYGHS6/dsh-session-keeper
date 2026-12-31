@@ -15,6 +15,26 @@
   padding-right: var(--dsh-session-list-edge-inset);
 }
 
+.draftError {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  color: var(--dsw-alias-label-primary);
+  background: var(--dsw-alias-interactive-bg-hover);
+  font-size: 13px;
+}
+
+.draftError button {
+  flex: none;
+  color: inherit;
+  background: transparent;
+  border: none;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
 .root.rail {
   padding-right: 0;
 }

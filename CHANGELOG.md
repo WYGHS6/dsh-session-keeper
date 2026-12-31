@@ -22,6 +22,33 @@ against this build.
 
 ## [Unreleased]
 
+## [1.2.2-rc.4] — Local candidate
+
+- Tested installation and startup on Windows 11 with DSH NEXT `2.0.24-next` and core `0.2.2-rc.5` only. Earlier and later desktop and core versions are untested.
+
+- Pinned the development-only invariant types to a release compatible with Cordis 4.1.0 after comparing both the declarations and runtime entry byte for byte. The distribution retains its existing optional peer range.
+- Load CSS Modules as virtual modules using Lightning CSS. Preserve generated line numbers during style injection and verify the final source mappings and single style mount in the emitted client.
+- Include the build configuration and CSS plugin in strict TypeScript checks.
+
+## [1.2.2-rc.3] — Local candidate
+
+- Local testing identified incorrect draft assignment and loss of hidden items during reordering. Draft creation now follows the DSH navigation callback. Sorting retains hidden items and pin partitions.
+- Added sidebar keyboard controls, pin indicators, and a batch-aware recycle bin filter. Previews verify both identifiers and distinguish unreadable records from empty conversations.
+- Matched the DSH 0.2.2-rc.5 SDK, generated the missing remote signatures and added offline bundle tests. The build can regenerate the entire lib directory from source and protocol templates.
+
+## [1.2.2-rc.2] — Local DSH verification
+
+- Read assistant replies stored in DSH v4 nested message envelopes. Keep stream metadata out of the recycle preview and localize speaker labels.
+- Distinguish a deliberately disabled full-text index from a connection error. Title and workspace search continue to work without enabling or changing the host index.
+
+## [1.2.2-rc.1] — Local preview
+
+- Search now respects the archive filter for names, workspaces and message content. Pinned rows and drafts follow the same visibility rules. Avoid scanning the complete session list once per result.
+- Preserve Chinese IME composition during category creation, rename and search.
+- Restore the selected recycle batch from any entry point. Show conflicts, protect newer files and retain failed items for retry. Require confirmation before irreversible expiry cleanup.
+- Keep the recycle bin in view first, show local dates and totals, and prevent a late transcript response from replacing another preview.
+- Exercise the assembled slot adapters and synthetic Host profiles. Package the newly built Host and client together without a running DSH profile.
+
 ## [1.2.1] — 2026-10-25
 
 ### Documentation

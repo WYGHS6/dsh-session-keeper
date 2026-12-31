@@ -36,17 +36,15 @@
  *
  * @module
  */
-import { existsSync } from 'node:fs'
-import { mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
+import { constants, existsSync } from 'node:fs'
+import { copyFile, lstat, mkdir, readdir, readFile, realpath, rename, rm, stat, unlink, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join, sep } from 'node:path'
 import zlib from 'node:zlib'
+import type { RecycleScope, StoredSessionId } from './recycle-types.ts'
 
-/** A stored Session's durable identity, e.g. `session-<uuid>`. */
-export type StoredSessionId = string
-
-/** How much of a Session a delete takes with it. */
-export type RecycleScope = 'record' | 'artifacts' | 'everything'
+export type { RecycleScope, StoredSessionId } from './recycle-types.ts'
 
 /** One Session log relocated by a delete, and how to put it back. */
 export interface RecycledSession {
@@ -89,6 +87,8 @@ export interface RecycleBatch {
   artifactEntries?: RecycledArtifact[]
   /** Sessions archived before the delete, re-archived when the undo runs. */
   wasArchived?: StoredSessionId[]
+  /** Archiving to stop activity also removes a pin. Reinstate it on undo. */
+  wasPinned?: StoredSessionId[]
   /** Workspaces each moved Session was detached from, for the undo path. */
   detachedFrom?: readonly { sessionId: StoredSessionId; workspaceId: string }[]
 }
@@ -154,6 +154,7 @@ export interface TranscriptMessage {
 /** A stored Session's readable transcript. */
 export interface TranscriptReport {
   sessionId: StoredSessionId
+  batchId?: string
   found: boolean
   trashed: boolean
   total: number
@@ -183,7 +184,7 @@ export interface DeleteScan {
   ok: true
   sessionId: StoredSessionId
   cwd: string | null
-  store: { directories: string[]; bytes: number }
+  store: { directories: number; bytes: number }
   artifacts: { allowed: AllowedArtifact[]; refused: RefusedArtifact[]; totalBytes: number }
   warnings: string[]
 }
@@ -224,6 +225,11 @@ export function sessionsRoot(dshHome = resolveDshHome()): string {
 /** Absolute path of the recycle bin root. */
 export function trashRoot(dshHome = resolveDshHome()): string {
   return join(dshHome, 'trash')
+}
+
+/** Two windows can start deleting in the same millisecond. */
+export function createBatchId(stamp: string): string {
+  return stamp.replace(/[:.]/g, '-') + '-' + randomUUID()
 }
 
 /** Path of the recycle-bin manifest inside one batch directory. */
@@ -271,20 +277,23 @@ export async function locateSession(
  * Containers inside the recycle bin that still hold this Session.
  *
  * The bin layout repeats the live one - `<trash>/<batch>/<container>/<id>` - so
- * a transcript request for a deleted Session has to look through every batch,
- * newest first, before it can say the log is gone.
+ * a legacy request looks through batches newest first. A preview made from
+ * the bin is bound to the exact batch that the user selected.
  *
  * @param sessionId - the stored Session id.
  * @param dshHome - dsh home override, for tests.
+ * @param batchId - optional exact batch; missing or invalid means no match.
  * @returns the first container holding it, with the batch it belongs to.
  */
 export async function locateTrashedSession(
   sessionId: StoredSessionId,
   dshHome = resolveDshHome(),
+  batchId?: string,
 ): Promise<{ batchId: string; container: string; path: string } | undefined> {
   const root = trashRoot(dshHome)
-  const batches = await listBatches(dshHome)
+  const batches = batchId === undefined ? await listBatches(dshHome) : [await readNamedBatch(batchId, dshHome)]
   for (const batch of batches) {
+    if (!batch) continue
     for (const entry of batch.entries) {
       if (entry.sessionId !== sessionId) continue
       const candidate = join(root, batch.batchId, entry.container, sessionId)
@@ -310,6 +319,42 @@ async function directorySize(path: string): Promise<number> {
   return total
 }
 
+/** Check persisted data before sorting it or using its names to locate files. */
+function matchesBatch(value: unknown, name: string): value is RecycleBatch {
+  if (value === null || typeof value !== 'object') return false
+  const batch = value as Partial<RecycleBatch>
+  const component = (s: unknown): s is string =>
+    typeof s === 'string' && s !== '' && s !== '.' && s !== '..' && !/[\\/\0:]/.test(s)
+  const payload = (entry: RecycledSession | RecycledArtifact) =>
+    typeof entry?.origin === 'string' && entry.origin !== '' && Number.isSafeInteger(entry.sizeBytes) && entry.sizeBytes >= 0
+  const ids = (list: unknown) => list === undefined || (Array.isArray(list) && list.every(component))
+  return batch.batchId === name && typeof batch.deletedAt === 'string' && Number.isFinite(Date.parse(batch.deletedAt))
+    && Array.isArray(batch.entries) && batch.entries.length > 0
+    && batch.entries.every(entry => payload(entry) && component(entry.container) && component(entry.sessionId))
+    && (batch.artifactEntries === undefined || (Array.isArray(batch.artifactEntries)
+      && batch.artifactEntries.every(entry => payload(entry) && entry.container === ARTIFACT_CONTAINER
+        && typeof entry.displayPath === 'string' && entry.displayPath !== '')))
+    && ids(batch.wasArchived) && ids(batch.wasPinned)
+}
+
+async function readManifest(root: string, name: string): Promise<RecycleBatch | undefined> {
+  try {
+    const data: unknown = JSON.parse(await readFile(manifestPath(join(root, name)), 'utf8'))
+    return matchesBatch(data, name) ? data : undefined
+  } catch {
+    // A missing or corrupt manifest must not hide other readable batches.
+    return undefined
+  }
+}
+
+/** Read only the requested bin directory. Never follow a junction or leave the bin. */
+export async function readNamedBatch(batchId: string, dshHome = resolveDshHome()): Promise<RecycleBatch | undefined> {
+  const root = trashRoot(dshHome)
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(batchId) || dirname(join(root, batchId)) !== root) return undefined
+  if (!(await lstat(join(root, batchId)).catch(() => undefined))?.isDirectory()) return undefined
+  return readManifest(root, batchId)
+}
+
 /** Read every batch manifest in the recycle bin, newest first. */
 export async function listBatches(dshHome = resolveDshHome()): Promise<RecycleBatch[]> {
   const root = trashRoot(dshHome)
@@ -318,13 +363,8 @@ export async function listBatches(dshHome = resolveDshHome()): Promise<RecycleBa
     .map(entry => entry.name)
   const batches: RecycleBatch[] = []
   for (const name of names) {
-    const raw = await readFile(manifestPath(join(root, name)), 'utf8').catch(() => undefined)
-    if (raw === undefined) continue
-    try {
-      batches.push(JSON.parse(raw) as RecycleBatch)
-    } catch {
-      // A corrupt manifest must not hide the batches that are still readable.
-    }
+    const batch = await readManifest(root, name)
+    if (batch) batches.push(batch)
   }
   return batches.sort((left, right) => right.deletedAt.localeCompare(left.deletedAt))
 }
@@ -334,12 +374,19 @@ export async function listBatches(dshHome = resolveDshHome()): Promise<RecycleBa
  *
  * @param batchDir - directory the manifest belongs to.
  * @param batch - the batch to record.
- * @param dshHome - dsh home override, for tests.
+ * @param _dshHome - retained for existing callers. The batch directory determines the volume.
  */
-export async function persistBatch(batchDir: string, batch: RecycleBatch, dshHome = resolveDshHome()): Promise<void> {
+export async function persistBatch(batchDir: string, batch: RecycleBatch, _dshHome?: string): Promise<void> {
   await mkdir(batchDir, { recursive: true })
-  await writeFile(manifestPath(batchDir), JSON.stringify(batch, null, 2), 'utf8')
-  await mkdir(trashRoot(dshHome), { recursive: true })
+  // Keep the old manifest readable even if the write runs out of disk space.
+  const pending = join(batchDir, 'manifest-' + randomUUID() + '.tmp')
+  try {
+    await writeFile(pending, JSON.stringify(batch, null, 2), { encoding: 'utf8', flag: 'wx' })
+    await rename(pending, manifestPath(batchDir))
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') await unlink(pending).catch(() => undefined)
+    throw error
+  }
 }
 
 /**
@@ -438,7 +485,7 @@ export async function recycleSessions(
   dshHome = resolveDshHome(),
 ): Promise<RecycleResult> {
   const stamp = new Date().toISOString()
-  const batchId = stamp.replace(/[:.]/g, '-')
+  const batchId = createBatchId(stamp)
   const batchDir = join(trashRoot(dshHome), batchId)
   const entries: RecycledSession[] = []
 
@@ -475,31 +522,77 @@ export async function recycleSessions(
   return { ok: true, batch, artifactCount: 0, artifactBytes: 0, releasedArchived: [], detachedFrom: [] }
 }
 
+/** A dangling symlink is occupied too. Never turn a permissions error into a free path. */
+async function occupied(path: string): Promise<boolean> {
+  try {
+    await lstat(path)
+    return true
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false
+    throw error
+  }
+}
+
 /**
- * Put the most recently deleted batch (or a named one) back.
- *
- * Restoration is best-effort per entry: an entry whose origin directory has
- * since been removed is reported rather than silently dropped, because the
- * caller has to tell the user their Session came back incomplete.
+ * Put a named batch (or the newest one) back. Log-only batches can partially
+ * succeed. Artifacts have no per-session owner in the manifest, so check the
+ * entire batch first, and retain every bin copy until the logs are restored.
  */
 export async function restoreBatch(
   options: { batchId?: string } = {},
   dshHome = resolveDshHome(),
 ): Promise<RestoreResult> {
-  const batches = await listBatches(dshHome)
-  const batch = options.batchId === undefined ? batches[0] : batches.find(item => item.batchId === options.batchId)
+  const batch = options.batchId === undefined ? (await listBatches(dshHome))[0] : await readNamedBatch(options.batchId, dshHome)
   if (batch === undefined) return { ok: false, error: { code: 'no-batch' } }
 
   const batchDir = join(trashRoot(dshHome), batch.batchId)
   const restored: StoredSessionId[] = []
   const failed: { sessionId: StoredSessionId; reason: string }[] = []
 
+  const artifacts = batch.artifactEntries ?? []
+  let copied = 0
+  if (artifacts.length > 0) {
+    const blocked = (reason: string): RestoreResult => ({
+      ok: true, batchId: batch.batchId, restored: [], reattached: [], rearchived: [],
+      failed: batch.entries.map(({ sessionId }) => ({ sessionId, reason })),
+    })
+    // A log conflict must not cause attachments to appear on their own.
+    try {
+      for (const entry of batch.entries) {
+        if (await occupied(entry.origin)) return blocked('origin-occupied')
+        if (!(await lstat(join(batchDir, entry.container, entry.sessionId))).isDirectory()) return blocked('session-log-not-found')
+      }
+    } catch {
+      return blocked('session-log-unavailable')
+    }
+    const files = artifacts.map(entry => ({
+      source: join(batchDir, entry.container, Buffer.from(entry.displayPath, 'utf8').toString('base64url')),
+      origin: entry.origin,
+    }))
+    try {
+      for (const file of files) {
+        if (await occupied(file.origin)) return blocked('artifact-origin-occupied')
+        if (!(await lstat(file.source)).isFile()) return blocked('artifact-restore-failed')
+      }
+      for (const file of files) {
+        await mkdir(dirname(file.origin), { recursive: true })
+        // rename() can overwrite a file created after the check above.
+        await copyFile(file.source, file.origin, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE)
+        copied++
+      }
+    } catch (error) {
+      // Keep completed copies at their destinations. Retry only pending files,
+      // never delete or overwrite anything another process could have edited.
+      if (copied > 0) await persistBatch(batchDir, { ...batch, artifactEntries: artifacts.slice(copied) }, dshHome)
+      return blocked((error as NodeJS.ErrnoException).code === 'EEXIST' ? 'artifact-origin-occupied' : 'artifact-restore-failed')
+    }
+  }
+
   for (const entry of batch.entries) {
     const source = join(batchDir, entry.container, entry.sessionId)
     try {
       await mkdir(dirname(entry.origin), { recursive: true })
-      const occupied = await stat(entry.origin).then(() => true).catch(() => false)
-      if (occupied) {
+      if (await occupied(entry.origin)) {
         failed.push({ sessionId: entry.sessionId, reason: 'origin-occupied' })
         continue
       }
@@ -510,27 +603,13 @@ export async function restoreBatch(
     }
   }
 
-  // Artifacts come back only when their log came back: a file reappearing next
-  // to a log that is still in the bin would be a half-undo.
-  for (const entry of batch.artifactEntries ?? []) {
-    const stored = join(batchDir, entry.container, Buffer.from(entry.displayPath, 'utf8').toString('base64url'))
-    try {
-      const occupied = await stat(entry.origin).then(() => true).catch(() => false)
-      if (occupied) continue
-      await mkdir(dirname(entry.origin), { recursive: true })
-      await rename(stored, entry.origin)
-    } catch {
-      // A missing artifact copy is not worth failing the log restore over.
-    }
-  }
-
   if (restored.length > 0 && failed.length === 0) await rm(batchDir, { recursive: true, force: true })
-  else {
-    await writeFile(
-      manifestPath(batchDir),
-      JSON.stringify({ ...batch, entries: batch.entries.filter(entry => failed.some(item => item.sessionId === entry.sessionId)) }, null, 2),
-      'utf8',
-    )
+  else if (copied > 0 || restored.length > 0) {
+    await persistBatch(batchDir, {
+      ...batch,
+      entries: batch.entries.filter(entry => failed.some(item => item.sessionId === entry.sessionId)),
+      ...(copied > 0 ? { artifactEntries: [] } : {}),
+    }, dshHome)
   }
 
   return { ok: true, batchId: batch.batchId, restored, failed, reattached: [], rearchived: [] }
@@ -623,6 +702,12 @@ export async function listTrashedSessions(dshHome = resolveDshHome()): Promise<T
  * @returns the concatenated plain text.
  */
 export function decompressSessionLog(buffer: Buffer): string {
+  return decodeSessionFrames(buffer).text
+}
+
+/** Preserve good frames after a torn write, but distinguish unreadable data from an empty chat. */
+function decodeSessionFrames(buffer: Buffer): { text: string; damaged: boolean } {
+  if (buffer.length === 0) return { text: '', damaged: false }
   const MAGIC = [0x28, 0xb5, 0x2f, 0xfd]
   const offsets: number[] = []
   for (let index = 0; index + 4 <= buffer.length; index += 1) {
@@ -631,21 +716,22 @@ export function decompressSessionLog(buffer: Buffer): string {
   }
   if (offsets.length === 0) {
     try {
-      return zlib.zstdDecompressSync(buffer).toString('utf8')
+      return { text: zlib.zstdDecompressSync(buffer).toString('utf8'), damaged: false }
     } catch {
-      return ''
+      return { text: '', damaged: true }
     }
   }
   const parts: string[] = []
+  let damaged = offsets[0] !== 0
   for (const [index, offset] of offsets.entries()) {
     const end = offsets[index + 1] ?? buffer.length
     try {
       parts.push(zlib.zstdDecompressSync(buffer.subarray(offset, end)).toString('utf8'))
     } catch {
-      // Torn tail; keep whatever the earlier frames gave us.
+      damaged = true
     }
   }
-  return parts.join('')
+  return { text: parts.join(''), damaged }
 }
 
 /** Flatten one stored record to the text a reader should see. */
@@ -659,7 +745,12 @@ function recordText(record: Record<string, unknown>): string {
     if (node.type === 'image' || node.type === 'image_url') { pieces.push('[image]'); return }
     for (const key of ['content', 'text', 'name']) if (key in node) walk(node[key])
   }
-  walk(record.data)
+  // In DSH v4 a reply wraps its message in { turn, step, message, stream }.
+  // Read only the visible message, never the parallel stream or tool metadata.
+  const data = record.data
+  const message = data !== null && typeof data === 'object' && 'message' in data
+    ? data.message : data
+  walk(message)
   return pieces.join(' ').replace(/\s+/g, ' ').trim()
 }
 
@@ -819,37 +910,52 @@ export async function scanSession(
  * @param sessionId - the stored Session id.
  * @param limit - newest messages to keep.
  * @param dshHome - dsh home override, for tests.
+ * @param batchId - when present, read only that batch's copy, even if the session is also live.
  * @returns the readable rows plus whether the log was found and where.
  */
 export async function readTranscript(
   sessionId: StoredSessionId,
   limit = 200,
   dshHome = resolveDshHome(),
+  batchId?: string,
 ): Promise<TranscriptReport> {
   const empty: TranscriptReport = { sessionId, found: false, trashed: false, total: 0, toolCalls: 0, messages: [] }
-  const live = await locateSession(sessionId, dshHome)
-  const trashed = live.length === 0 ? await locateTrashedSession(sessionId, dshHome) : undefined
+  const live = batchId === undefined ? await locateSession(sessionId, dshHome) : []
+  const trashed = live.length === 0 ? await locateTrashedSession(sessionId, dshHome, batchId) : undefined
   const dir = live[0]?.path ?? trashed?.path
   if (dir === undefined) return empty
 
   const names = await readdir(dir).catch(() => [] as string[])
   const file = names.find(name => name.endsWith('.jsonl.zstd')) ?? names.find(name => name.endsWith('.jsonl'))
-  if (file === undefined) return { ...empty, found: true, trashed: trashed !== undefined }
+  if (file === undefined) return empty
   const raw = await readFile(join(dir, file)).catch(() => undefined)
-  if (raw === undefined) return { ...empty, found: true, trashed: trashed !== undefined }
-  const text = file.endsWith('.zstd') ? decompressSessionLog(raw) : raw.toString('utf8')
+  if (raw === undefined) return empty
+  const decoded = file.endsWith('.zstd') ? decodeSessionFrames(raw) : { text: raw.toString('utf8'), damaged: false }
+  const { text } = decoded
+  let damaged = decoded.damaged
 
   const messages: TranscriptMessage[] = []
   let total = 0
   let toolCalls = 0
-  for (const line of text.split('\n')) {
+  // Walk newest first. Still count every event, but avoid allocating every
+  // line at once or flattening message bodies outside the requested window.
+  // Match slice(-limit) for fractional limits and keep 0 as "all".
+  const count = Math.trunc(limit)
+  const maxMessages = count > 0 ? count : Infinity
+  let end = text.length
+  while (end > 0) {
+    const boundary = text.lastIndexOf('\n', end - 1)
+    const line = text.slice(boundary + 1, end)
+    end = boundary
     if (line.trim() === '') continue
     let record: Record<string, unknown>
-    try { record = JSON.parse(line) as Record<string, unknown> } catch { continue }
-    const type = typeof record.type === 'string' ? record.type : ''
+    try { record = JSON.parse(line) as Record<string, unknown> } catch { damaged = true; continue }
+    if (typeof record?.type !== 'string') { damaged = true; continue }
+    const type = record.type
     if (type === 'tool/call') { toolCalls += 1; continue }
     if (!TRANSCRIPT_TYPES.has(type)) continue
     total += 1
+    if (messages.length >= maxMessages) continue
     const body = recordText(record)
     const time = typeof record.time === 'number' ? record.time : undefined
     messages.push({
@@ -859,13 +965,15 @@ export async function readTranscript(
       ...(time === undefined ? {} : { time }),
     })
   }
+  if (damaged && messages.length === 0) return empty
   return {
     sessionId,
+    ...(batchId !== undefined && trashed !== undefined ? { batchId: trashed.batchId } : {}),
     found: true,
     trashed: trashed !== undefined,
     total,
     toolCalls,
-    messages: limit > 0 ? messages.slice(-limit) : messages,
+    messages: messages.reverse(),
   }
 }
 

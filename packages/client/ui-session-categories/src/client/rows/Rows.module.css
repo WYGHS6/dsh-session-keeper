@@ -44,8 +44,21 @@
   display:flex;
 }
 
-.searchResultRow:hover {
+.searchResultRow:hover,.searchResultRow.selected {
   background:var(--dsw-alias-interactive-bg-hover);
+}
+
+.projectRow:focus-visible,.categoryRow:focus-visible,.sessionRow:focus-visible,
+.searchResultRow:focus-visible,.iconButton:focus-visible {
+  outline:2px solid var(--dsw-alias-state-business-primary);
+  outline-offset:-2px;
+}
+
+.pinnedGlyph {
+  display:inline-flex;
+  align-items:center;
+  flex:none;
+  color:var(--dsw-alias-state-business-primary);
 }
 
 .searchResultHeading {
@@ -143,10 +156,6 @@
   height:28px;
 }
 
-.categoryRow:hover .rowActions,.categoryRow.menuOpen .rowActions {
-  display:inline-flex;
-}
-
 .categoryRow.menuOpen {
   background:var(--dsw-alias-interactive-bg-hover);
 }
@@ -230,7 +239,7 @@
   display:none;
 }
 
-.projectRow:hover .chevron {
+.projectRow:hover .chevron,.projectRow:focus-visible .chevron {
   display:inline-flex;
 }
 
@@ -238,7 +247,8 @@
   display:inline-flex;
 }
 
-.projectRow:hover .folder {
+.projectRow:hover .folder,.projectRow:focus-visible .folder,
+.projectRow:hover .archivedGlyph,.projectRow:focus-visible .archivedGlyph {
   display:none;
 }
 
@@ -326,15 +336,15 @@
   padding-left:8px;
 }
 
-.categoryRow:hover .rowActions,.categoryRow.menuOpen .rowActions,
-.projectRow:hover .rowActions,.projectRow.menuOpen .rowActions,
-.sessionRow:hover .rowActions,.sessionRow.menuOpen .rowActions {
+.categoryRow:hover .rowActions,.categoryRow.menuOpen .rowActions,.categoryRow:focus-within .rowActions,
+.projectRow:hover .rowActions,.projectRow.menuOpen .rowActions,.projectRow:focus-within .rowActions,
+.sessionRow:hover .rowActions,.sessionRow.menuOpen .rowActions,.sessionRow:focus-within .rowActions {
   display:inline-flex;
 }
 
 /* The timestamp is row metadata: pinned to the right edge (leading `auto`
    margin) and hidden on hover so the verbs can take that spot. */
-.sessionRow:hover .time,.sessionRow.menuOpen .time {
+.sessionRow:hover .time,.sessionRow.menuOpen .time,.sessionRow:focus-within .time {
   display:none;
 }
 
@@ -421,7 +431,7 @@
 }
 
 @media (prefers-reduced-motion:reduce) {
-  .sessionRow,.arrow {
+  .projectRow,.sessionRow,.arrow {
     transition:none;
     animation:none;
   }

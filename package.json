@@ -1,6 +1,6 @@
 {
   "name": "dsh-session-keeper",
-  "version": "1.2.1",
+  "version": "1.2.2-rc.4",
   "description": "DeepSeek Harness 的会话管理插件：工作区独立的分类树、拖拽排序、置顶、归档分区，以及可撤回的删除回收站。",
   "license": "MIT",
   "type": "module",
@@ -92,15 +92,37 @@
     }
   },
   "scripts": {
-    "build": "tsdown",
-    "test": "node scripts/test-tree-shim.mjs && node scripts/test-workspace-tree.mjs && node scripts/test-pin-hoist.mjs"
+    "build": "node scripts/build-all.mjs",
+    "typecheck": "tsc -p tsconfig.host.json --noEmit && tsc -p tsconfig.client.json --noEmit && tsc -p tsconfig.build.json --noEmit",
+    "test": "node scripts/test-suite.mjs"
   },
   "dependencies": {
     "clsx": "^2.1.1",
-    "zod": "^4.6.7"
+    "zod": "4.6.6"
   },
   "devDependencies": {
-    "@tsdown/css": "^0.23.1",
+    "@deepseek-ai/cordis": "4.1.0",
+    "@deepseek-ai/dsh-api-gateway": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-api-session-controller": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-api-workspace-controller": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-invariants": "0.1.5-rc.2",
+    "@deepseek-ai/schemastery": "3.19.0",
+    "@deepseek-ai/dsh-brand": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-client-locale": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-client-store": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-client-ui-conversation": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-client-ui-primitives": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-client-ui-sidebar": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-client-ui-slots": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-session": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-storage-domain": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-typert-protocol": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-workspace": "0.2.2-rc.5",
+    "@types/react": "18.3.33",
+    "@types/react-dom": "18.3.7",
+    "react": "18.3.1",
+    "react-dom": "18.3.1",
+    "lightningcss": "1.33.0",
     "@types/node": "^26.6.5",
     "esbuild": "^0.28.2",
     "tsdown": "0.22.2",

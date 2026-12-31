@@ -5,16 +5,10 @@
  * register() receives the factory and the browser derives its PropsStore
  * share from the return type.
  */
-import { defineStore } from '@deepseek-ai/dsh-client-store'
+import { defineStore, type EngineStoreHandle } from '@deepseek-ai/dsh-client-store'
 
-/**
- * The store handle this module hands to the slot registration. `defineStore`
- * returns the spec, its bound actions, and the subscription surface in one
- * object; the browser treats it as opaque, so the local alias only has to name
- * that shape for the declaration below.
- */
-export type EngineStoreHandle<State, Actions> = ReturnType<typeof defineStore<State, Actions>>
-
+/** The archive section has its own expansion state even though it has no Workspace. */
+export const ARCHIVED_KEY = '__archived__'
 
 /** Browser-local order account for the hierarchy-free flat Session list. */
 export const FLAT_SESSION_ORDER_KEY = '__flat_session_order__'
@@ -76,15 +70,6 @@ type WorkspaceViewState = {
    * off restores the in-category behaviour (the row leads its own group).
    */
   hoistPinned: boolean
-  /**
-   * Whether the session-manager dialog is open.
-   *
-   * Deliberately NOT persisted (see the `persist` allow-list below): a dialog
-   * that reopens itself on the next launch is a trap, not a convenience. It
-   * lives in the shared store only so the footer button (which owns the click)
-   * and the dialog (which owns the data) can be one surface.
-   */
-  managerOpen: boolean
 }
 
 /**
@@ -108,8 +93,6 @@ type WorkspaceViewActions = {
   setSessionOrder: (draft: WorkspaceViewState, accountKey: string, order: string[]) => void
   /** Toggle the global hoist of pinned Sessions out of their category. */
   setHoistPinned: (draft: WorkspaceViewState, hoist: boolean) => void
-  openManager: (draft: WorkspaceViewState) => void
-  closeManager: (draft: WorkspaceViewState) => void
 }
 
 /**
@@ -130,7 +113,6 @@ export function createWorkspaceViewStore(): EngineStoreHandle<WorkspaceViewState
       // Pinned Sessions start hoisted above every category: a pin is a
       // statement about prominence in the whole list, not inside one group.
       hoistPinned: true,
-      managerOpen: false,
     }),
     persist: 'dsh.session-categories.view.v2',
     actions: {
@@ -155,13 +137,13 @@ export function createWorkspaceViewStore(): EngineStoreHandle<WorkspaceViewState
         // costs a few strings and nothing else.
         const keep = (key: string): boolean => retained.has(key) || key.startsWith(CATEGORY_ORDER_PREFIX)
         d.groupExpansion = Object.fromEntries(
-          Object.entries(d.groupExpansion).filter(([key]) => retained.has(key)),
+          Object.entries(d.groupExpansion).filter(([key]) => key === ARCHIVED_KEY || retained.has(key)),
         )
         d.sessionOrderByAccount = Object.fromEntries(
           Object.entries(d.sessionOrderByAccount).filter(([key]) => keep(key)),
         )
         d.sessionUpdatedAtByAccount = Object.fromEntries(
-          Object.entries(d.sessionUpdatedAtByAccount).filter(([key]) => retained.has(key)),
+          Object.entries(d.sessionUpdatedAtByAccount).filter(([key]) => keep(key)),
         )
       },
       syncSessionOrderAccount: (d, accountKey: string, order: string[], updatedAt: Record<string, number>) => {
@@ -172,8 +154,6 @@ export function createWorkspaceViewStore(): EngineStoreHandle<WorkspaceViewState
         d.sessionOrderByAccount[accountKey] = order
       },
       setHoistPinned: (d, hoist) => { d.hoistPinned = hoist },
-      openManager: (d) => { d.managerOpen = true },
-      closeManager: (d) => { d.managerOpen = false },
     },
   })
 }

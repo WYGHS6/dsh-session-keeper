@@ -34,3 +34,28 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
 export declare const TYPERT_REMOTE: TypertRemoteContribution
 export default TYPERT_REMOTE
 //# sourceMappingURL=typert.remote-client.d.ts.map
+
+// --- session recycle methods (added by scripts/inject-recycle-descriptors.mjs) ---
+import type * as Wire from './types/recycle-types.js'
+declare module '@deepseek-ai/dsh-typert-protocol' {
+  interface TypertRemoteNamespace$73657373696f6e43617465676f72696573 {
+    deleteSessions: (request: Wire.SessionRecycleDeleteRequest) => Promise<RemoteResult<Wire.RecycleReply<Wire.SessionRecycleDeleteResult>>>
+    undoDeleteSessions: (request: Wire.SessionRecycleUndoRequest) => Promise<RemoteResult<Wire.RecycleReply<Wire.SessionRecycleUndoResult>>>
+    listRecycledSessions: () => Promise<RemoteResult<Wire.RecycleReply<Wire.SessionRecycleListResult>>>
+    sweepRecycledSessions: (request: Wire.SessionRecycleSweepRequest) => Promise<RemoteResult<Wire.RecycleReply<Wire.SessionRecycleSweepResult>>>
+    scanSession: (request: Wire.SessionRecycleScanRequest) => Promise<RemoteResult<Wire.RecycleReply<Wire.SessionRecycleScanResult>>>
+    readTranscript: (request: Wire.SessionRecycleTranscriptRequest) => Promise<RemoteResult<Wire.RecycleReply<Wire.SessionRecycleTranscriptResult>>>
+    listTrashedSessions: () => Promise<RemoteResult<Wire.RecycleReply<Wire.SessionRecycleTrashedResult>>>
+    purgeBatch: (request: Wire.SessionRecyclePurgeRequest) => Promise<RemoteResult<Wire.RecycleReply<Wire.SessionRecyclePurgeResult>>>
+  }
+  interface TypertRemoteMap {
+    'sessionCategories/deleteSessions': TypertRemoteNamespace$73657373696f6e43617465676f72696573['deleteSessions']
+    'sessionCategories/undoDeleteSessions': TypertRemoteNamespace$73657373696f6e43617465676f72696573['undoDeleteSessions']
+    'sessionCategories/listRecycledSessions': TypertRemoteNamespace$73657373696f6e43617465676f72696573['listRecycledSessions']
+    'sessionCategories/sweepRecycledSessions': TypertRemoteNamespace$73657373696f6e43617465676f72696573['sweepRecycledSessions']
+    'sessionCategories/scanSession': TypertRemoteNamespace$73657373696f6e43617465676f72696573['scanSession']
+    'sessionCategories/readTranscript': TypertRemoteNamespace$73657373696f6e43617465676f72696573['readTranscript']
+    'sessionCategories/listTrashedSessions': TypertRemoteNamespace$73657373696f6e43617465676f72696573['listTrashedSessions']
+    'sessionCategories/purgeBatch': TypertRemoteNamespace$73657373696f6e43617465676f72696573['purgeBatch']
+  }
+}

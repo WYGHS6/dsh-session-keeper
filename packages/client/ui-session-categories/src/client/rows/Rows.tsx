@@ -4,8 +4,8 @@
  * except workspace Rename/Delete and session Rename/Fork/Archive; the session
  * and workspace hover cards are suppressed while a menu is open.
  */
-import { useState } from 'react'
-import type { CSSProperties } from 'react'
+import { useRef, useState } from 'react'
+import type { CSSProperties, KeyboardEvent } from 'react'
 import clsx from 'clsx'
 import {
   HoverCard, IconArchiveOutlineRegular, IconBranchOutlineRegular, IconEditOutlineRegular,
@@ -34,10 +34,11 @@ const CATEGORY_DRAG_TYPE = 'application/x-dsh-session-category'
 function readCategoryDrag(dataTransfer: DataTransfer): CategoryDragPayload | null {
   try {
     const value: unknown = JSON.parse(dataTransfer.getData(CATEGORY_DRAG_TYPE))
-    if (typeof value !== 'object' || value === null || !('kind' in value) || !('workspaceId' in value)) return null
+    if (typeof value !== 'object' || value === null || !('kind' in value)
+      || !('workspaceId' in value) || typeof value.workspaceId !== 'string') return null
     if (value.kind === 'category' && 'categoryId' in value && typeof value.categoryId === 'string') return value as CategoryDragPayload
     if (value.kind === 'session' && 'sessionIds' in value && Array.isArray(value.sessionIds)
-      && value.sessionIds.every(id => typeof id === 'string')) return value as CategoryDragPayload
+      && value.sessionIds.length > 0 && value.sessionIds.every(id => typeof id === 'string')) return value as CategoryDragPayload
     return null
   } catch {
     return null
@@ -46,6 +47,41 @@ function readCategoryDrag(dataTransfer: DataTransfer): CategoryDragPayload | nul
 
 function hasCategoryDrag(dataTransfer: DataTransfer): boolean {
   return Array.from(dataTransfer.types).includes(CATEGORY_DRAG_TYPE)
+}
+
+/** Navigate the rendered rows only. Nested inputs, buttons and menus own their keys. */
+function onTreeKeyDown(event: KeyboardEvent<HTMLElement>): void {
+  const row = event.currentTarget
+  if (event.target !== row || event.defaultPrevented || event.nativeEvent.isComposing
+    || event.altKey || event.metaKey || event.ctrlKey || event.shiftKey) return
+  const key = event.key
+  const expanded = row.getAttribute('aria-expanded')
+  if ((key === 'Enter' || key === ' ') && row.tagName !== 'BUTTON'
+    || (key === 'ArrowLeft' && expanded === 'true')
+    || (key === 'ArrowRight' && expanded === 'false')) {
+    event.preventDefault()
+    event.stopPropagation()
+    if (!event.repeat) row.click()
+    return
+  }
+  if (key !== 'ArrowUp' && key !== 'ArrowDown' && key !== 'Home' && key !== 'End') return
+  const tree = row.closest('[role="tree"]')
+  if (!tree) return
+  const rows = Array.from(tree.querySelectorAll<HTMLElement>('[role="treeitem"]'))
+  const index = rows.indexOf(row)
+  if (index < 0) return
+  const next = key === 'Home' ? 0 : key === 'End' ? rows.length - 1 : index + (key === 'ArrowUp' ? -1 : 1)
+  event.preventDefault()
+  event.stopPropagation()
+  rows[next]?.focus()
+}
+
+function PinIndicator({ t }: { t: RowTranslate }) {
+  return (
+    <span className={css.pinnedGlyph} role="img" aria-label={t('pinned.label')} title={t('pinned.label')}>
+      <IconPinOutlineRegular size={14} />
+    </span>
+  )
 }
 
 function actionFailure(value: unknown): string | null {
@@ -179,6 +215,8 @@ export function ProjectRowItem({ group, onToggle, onCreate, actions, collapsedIn
       // shifts the header row, its category rows and its session rows alike.
       // A depth style here as well would double-count that nesting.
       role="treeitem"
+      tabIndex={0}
+      onKeyDown={onTreeKeyDown}
       aria-expanded={row.expanded}
       onClick={onToggle}
       draggable={drag !== undefined}
@@ -300,6 +338,7 @@ export function CategoryRowItem({
   const [menuOpen, setMenuOpen] = useState(false)
   const [renaming, setRenaming] = useState(false)
   const [draft, setDraft] = useState(node.title)
+  const rowRef = useRef<HTMLDivElement>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [dropTarget, setDropTarget] = useState(false)
@@ -310,9 +349,12 @@ export function CategoryRowItem({
     if (busy || title === '') return
     setBusy(true)
     setError(null)
-    Promise.resolve(onRename(node.id, title)).then(() => {
+    Promise.resolve().then(() => onRename(node.id, title)).then((result) => {
+      const message = actionFailure(result)
       setBusy(false)
+      if (message !== null) { setError(message); return }
       setRenaming(false)
+      rowRef.current?.focus()
     }).catch((reason: unknown) => {
       setBusy(false)
       setError(reason instanceof Error ? reason.message : String(reason))
@@ -332,7 +374,7 @@ export function CategoryRowItem({
     if (busy) return
     setBusy(true)
     setError(null)
-    Promise.resolve(onMove(node.id, parentId)).then((result) => {
+    Promise.resolve().then(() => onMove(node.id, parentId)).then((result) => {
       const message = actionFailure(result)
       setBusy(false)
       if (message === null) setMenuOpen(false)
@@ -349,6 +391,9 @@ export function CategoryRowItem({
         dropHalf === 'before' && css.dropBefore, dropHalf === 'after' && css.dropAfter)}
       style={{ '--category-depth': depth } as CSSProperties}
       role="treeitem"
+      ref={rowRef}
+      tabIndex={renaming ? -1 : 0}
+      onKeyDown={renaming ? undefined : onTreeKeyDown}
       aria-label={node.title}
       aria-expanded={node.expanded}
       data-category-drop-target={dropTarget ? 'true' : undefined}
@@ -395,8 +440,19 @@ export function CategoryRowItem({
         <input autoFocus className={css.renameInput} aria-label={t('field.categoryName')} value={draft} disabled={busy}
           onClick={event => { event.stopPropagation() }} onChange={event => { setDraft(event.target.value) }}
           onKeyDown={event => {
+            if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) {
+              event.stopPropagation()
+              return
+            }
+            if (event.key !== 'Enter' && event.key !== 'Escape') return
+            event.preventDefault()
+            event.stopPropagation()
             if (event.key === 'Enter') submitRename()
-            if (event.key === 'Escape' && !busy) setRenaming(false)
+            else if (!busy) {
+              setError(null)
+              setRenaming(false)
+              rowRef.current?.focus()
+            }
           }} />
       ) : <span className={css.title}>{node.title}</span>}
       <span className={css.rowActions}>
@@ -411,8 +467,7 @@ export function CategoryRowItem({
           ]}
           onSelect={(id) => {
             if (id === 'create-category') { onCreateCategory?.(node.id); setMenuOpen(false) }
-            if (id === 'rename') { setDraft(node.title); setRenaming(true) }
-            if (id === 'rename') setMenuOpen(false)
+            if (id === 'rename') { setError(null); setDraft(node.title); setRenaming(true); setMenuOpen(false) }
             if (id === 'move-root') submitMove(null)
             if (id.startsWith('move:')) submitMove(id.slice(5) as SessionCategoryId)
             if (id === 'delete') { setMenuOpen(false); onDelete(node.id) }
@@ -543,14 +598,20 @@ export function SearchResultItem({ result, currentId, onOpen, t }: {
       className={clsx(css.searchResultRow, selected && css.selected)}
       role="treeitem"
       aria-selected={selected}
+      onKeyDown={onTreeKeyDown}
       onClick={() => { onOpen(result.id) }}
     >
       <span className={css.searchResultHeading}>
         <span className={css.slot}>
-          {(primaryStatus.state !== 'done' || result.completed) && (
+          {result.archived ? (
+            <span className={css.archivedGlyph} role="img" aria-label={t('archived.label')} title={t('archived.label')}>
+              <IconArchiveOutlineRegular size={14} />
+            </span>
+          ) : (primaryStatus.state !== 'done' || result.completed) && (
             <SessionStatusDots statuses={statuses} />
           )}
         </span>
+        {result.pinned && <PinIndicator t={t} />}
         <span className={css.searchResultTitle}>{result.title}</span>
       </span>
       <span className={css.searchResultMeta}>
@@ -631,7 +692,7 @@ export function SessionNodeItem({ node, currentId, now, onOpen, onRename, onFork
     if (categoryBusy || categoryMove === undefined) return
     setCategoryBusy(true)
     setCategoryError(null)
-    Promise.resolve(categoryMove.onMove(categoryId)).then((result) => {
+    Promise.resolve().then(() => categoryMove.onMove(categoryId)).then((result) => {
       const message = actionFailure(result)
       setCategoryBusy(false)
       if (message === null) setMenuOpen(false)
@@ -653,7 +714,7 @@ export function SessionNodeItem({ node, currentId, now, onOpen, onRename, onFork
     // Session's current state rather than offering two separate rows.
     node.pinned === true
       ? { id: 'unpin', label: t('menu.unpinSession'), icon: <IconPinOutlineRegular size={16} /> }
-      : { id: 'pin', label: t('menu.pinSession'), icon: <IconPinOutlineRegular size={16} /> },
+      : { id: 'pin', label: t('menu.pinSession'), icon: <IconPinOutlineRegular size={16} />, disabled: node.archived === true },
     // 20-native glyph in the menu's 16px icon slot (Menu.module.css .itemIcon).
     // The verb follows the row's own archive state: an archived row offers
     // "restore from archive" (which returns it to its workspace slot) instead of
@@ -688,7 +749,10 @@ export function SessionNodeItem({ node, currentId, now, onOpen, onRename, onFork
       )}
       style={categoryDepth === undefined ? undefined : { '--category-depth': categoryDepth } as CSSProperties}
       role="treeitem"
+      tabIndex={0}
+      onKeyDown={onTreeKeyDown}
       aria-selected={selected}
+      aria-description={node.archived ? t('archived.label') : undefined}
       onClick={() => { onOpen(node.id) }}
       draggable={drag !== undefined || categoryDraggable}
       onDragStart={drag === undefined && !categoryDraggable
@@ -738,6 +802,7 @@ export function SessionNodeItem({ node, currentId, now, onOpen, onRename, onFork
             : showStatus && <SessionStatusDots statuses={statuses} />}
         </span>
       )}
+      {node.pinned && <PinIndicator t={t} />}
       <span className={css.title}>{title}</span>
       {/* Trailing cells, left to right: the relative timestamp, then the verbs
           button at the row's far edge. The timestamp occupies a fixed column so
@@ -757,7 +822,7 @@ export function SessionNodeItem({ node, currentId, now, onOpen, onRename, onFork
               if (!id.startsWith('category:')) setMenuOpen(false)
               if (id === 'rename') onRename(node.id, row.title)
               if (id === 'fork') onFork(node.id)
-              if (id === 'pin') onPin(node.id)
+              if (id === 'pin' && !node.archived) onPin(node.id)
               if (id === 'unpin') onUnpin(node.id)
               if (id === 'archive') onArchive(node.id)
               if (id === 'unarchive') onUnarchive(node.id)

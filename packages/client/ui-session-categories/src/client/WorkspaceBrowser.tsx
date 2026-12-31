@@ -26,13 +26,15 @@ import type {
 import type { WorkspaceBrowserProps, DeleteScanOutcome } from './contract/slots.ts'
 import type { CategoryNode, GroupNode, SessionNode, SessionOrderBy } from './tree.ts'
 import {
-  ARCHIVED_KEY, buildCategoryTree, currentSessionId, deriveFlat, deriveGroups, deriveSearchResults, UNGROUPED_KEY,
+  ARCHIVED_KEY, buildCategoryTree, currentSessionId, deriveFlat, deriveGroups, deriveSearchResults, runningChildren, UNGROUPED_KEY,
 } from './tree.ts'
 import { CategoryRowItem, ProjectRowItem, SearchResultItem, SessionNodeItem } from './rows/Rows.tsx'
 import type { CategoryDragPayload } from './rows/Rows.tsx'
-import { FLAT_SESSION_ORDER_KEY, categoryOrderKey } from './stores.ts'
+import { FLAT_SESSION_ORDER_KEY, categoryOrderKey, type SessionGroupBy } from './stores.ts'
+import { projectFlatRows, reorderFlatRows } from './sessionActions.ts'
 import { WorkspacePickFlow } from './WorkspacePicker.tsx'
 import { DirectDirectoryFlow } from './DirectDirectoryFlow.tsx'
+import { restoreError, restoreFeedback } from './restoreFeedback.ts'
 import css from './WorkspaceBrowser.module.css'
 
 /**
@@ -272,7 +274,7 @@ function workspaceGroupHalf(e: { clientY: number; currentTarget: HTMLElement }):
 
 type SessionTreeProps = Pick<
   WorkspaceBrowserProps,
-  'useSessions' | 'startSession' | 'open' | 'forkSession'
+  'useSessions' | 'startSession' | 'startCategorySession' | 'open' | 'forkSession'
   | 'insertWorkspaceBefore' | 'insertSessionBefore' | 'renameCategory'
   | 'moveCategory' | 'reorderCategory' | 'assignSessions' | 't'
 > & {
@@ -337,7 +339,7 @@ type SessionTreeProps = Pick<
 
 /** The scrolling session tree; unmounting drops the sessions subscription and expand-all state. */
 function SessionTree({
-  useSessions, startSession, open, forkSession, workspaces, archivedSessionIds, archivedSessionIdsRaw, archivedFilter, nestWorkspaces,
+  useSessions, startSession, startCategorySession, open, forkSession, workspaces, archivedSessionIds, archivedSessionIdsRaw, archivedFilter, nestWorkspaces,
   renameCategory, moveCategory, reorderCategory, assignSessions, categorySnapshots,
   categoryExpansion, setCategoryExpanded, onCreateCategory, onDeleteCategory,
   onRenameRequest, onDeleteRequest, onSessionRename, onSessionArchive, onSessionUnarchive, onSessionDelete,
@@ -354,29 +356,22 @@ function SessionTree({
   const [drag, setDrag] = useState<DragState | null>(null)
   const sessionDropCommitted = useRef(false)
   const [workspaceDrag, setWorkspaceDrag] = useState<WorkspaceDragState | null>(null)
-  const [pendingCategorySession, setPendingCategorySession] = useState<{
-    workspaceId: WorkspaceId
-    categoryId: SessionCategoryId
-  } | null>(null)
+  const [draftError, setDraftError] = useState(false)
+  const draftAttempt = useRef(0)
+  const descendants = useMemo(() => runningChildren(list), [list])
   const workspaceDropCommitted = useRef(false)
   const previousOrderBy = useRef(orderBy)
   const nativeDragActive = drag !== null || workspaceDrag !== null
   useNativeDragAcceptance(nativeDragActive)
   const currentGroup = current === undefined
     ? undefined
-    : (workspaces.find(w => w.sessionIds.includes(current))?.workspaceId as string | undefined)
-      ?? UNGROUPED_KEY
+    : archivedSessionIdsRaw.includes(current)
+      ? ARCHIVED_KEY
+      : workspaces.find(w => w.sessionIds.includes(current))?.workspaceId ?? UNGROUPED_KEY
   useEffect(() => {
     if (current === undefined || currentGroup === undefined || Object.hasOwn(groupExpansion, currentGroup)) return
     setGroupExpanded(currentGroup, true)
   }, [current, currentGroup, setGroupExpanded, groupExpansion])
-  useEffect(() => {
-    if (pendingCategorySession === null || current === undefined) return
-    const workspace = workspaces.find(candidate => candidate.workspaceId === pendingCategorySession.workspaceId)
-    if (workspace === undefined || !workspace.sessionIds.includes(current)) return
-    setPendingCategorySession(null)
-    void assignSessions(pendingCategorySession.workspaceId, [current], pendingCategorySession.categoryId)
-  }, [assignSessions, current, pendingCategorySession, workspaces])
   const expandedGroups = useMemo(
     () => Object.entries(groupExpansion).filter(([, expanded]) => expanded).map(([key]) => key),
     [groupExpansion],
@@ -425,6 +420,7 @@ function SessionTree({
   )
   const groups = useMemo(
     () => deriveGroups(list, orderedWorkspaces, archivedSessionIds, {
+      descendants,
       expandedGroups,
       ...(sessionOrderByAccount[UNGROUPED_KEY] === undefined
         ? {}
@@ -437,77 +433,25 @@ function SessionTree({
       archivedFilter,
       nestWorkspaces,
     }, pinnedSessionIds, archivedSessionIdsRaw, archivedFilter),
-    [list, orderedWorkspaces, archivedSessionIds, expandedGroups, sessionOrderByAccount, pinnedSessionIds, archivedSessionIdsRaw, archivedFilter, groupExpansion, nestWorkspaces],
+    [list, descendants, orderedWorkspaces, archivedSessionIds, expandedGroups, sessionOrderByAccount, pinnedSessionIds, archivedSessionIdsRaw, archivedFilter, groupExpansion, nestWorkspaces],
   )
   const now = Date.now()
-  /** Pin set as a lookup, so anchor resolution can skip hoisted rows cheaply. */
-  const pinnedSet = useMemo(() => new Set(pinnedSessionIds as readonly string[]), [pinnedSessionIds])
-  /**
-   * Translate a pointer hit in the *rendered* row list into an anchor in the
-   * *stored* order.
-   *
-   * Pinned rows are hoisted to the front at render time but keep their original
-   * slot in the stored sequence, so `rendered[i]` and `stored[i]` are different
-   * sessions as soon as one row is pinned. Resolving the anchor by index inside
-   * the rendered list and then inserting into the stored list silently lands the
-   * dragged row somewhere the user did not point at. Walking forward from the
-   * hit until a row that is not the dragged one and not pinned gives an anchor
-   * that means the same thing in both lists; running off the end appends.
-   *
-   * @param rendered - Row ids in display order (pinned first).
-   * @param stored - Row ids in stored order (no pin partition).
-   * @param draggedId - Row being moved.
-   * @param overId - Row the pointer released on.
-   * @param half - Which half of `overId` the pointer released in.
-   * @param pinned - Registry-global pin set.
-   * @returns the anchor id to insert before, or undefined to append.
-   */
-  const storedAnchorFor = (
-    rendered: readonly string[],
-    stored: readonly string[],
-    draggedId: string,
-    overId: string,
-    half: 'before' | 'after',
-    pinned: ReadonlySet<string>,
-  ): string | undefined => {
-    const hitIndex = rendered.indexOf(overId)
-    if (hitIndex === -1) return undefined
-    const storedSet = new Set(stored)
-    for (let index = half === 'before' ? hitIndex : hitIndex + 1; index < rendered.length; index++) {
-      const id = rendered[index]!
-      if (id === draggedId || pinned.has(id) || !storedSet.has(id)) continue
-      return id
-    }
-    return undefined
-  }
-  const commitSessionDrag = (activeDrag: DragState, over: NonNullable<DragState['over']>): void => {
+  const commitSessionDrag = (
+    activeDrag: DragState, over: NonNullable<DragState['over']>, rendered: readonly SessionNode[],
+  ): void => {
     if (sessionDropCommitted.current) return
     sessionDropCommitted.current = true
     setDrag(null)
-    const group = groups.find(candidate => candidate.key === activeDrag.accountKey)
-    if (group === undefined) return
     const accountSessionIds = activeDrag.accountKey === UNGROUPED_KEY
       ? orderedUngroupedSessionIds
       : orderedWorkspaces.find(workspace => workspace.workspaceId === activeDrag.accountKey)?.sessionIds
     if (accountSessionIds === undefined) return
-    const anchor = storedAnchorFor(
-      group.sessions.map(session => session.id),
-      accountSessionIds,
-      activeDrag.sessionId,
-      over.id,
-      over.half,
-      pinnedSet,
-    )
-    if (anchor === activeDrag.sessionId) return
-    const sourceIndex = accountSessionIds.indexOf(activeDrag.sessionId)
-    const anchorIndex = anchor === undefined ? accountSessionIds.length : accountSessionIds.indexOf(anchor)
-    if (sourceIndex !== -1 && (anchorIndex === sourceIndex || anchorIndex === sourceIndex + 1)) return
-    const nextOrder = accountSessionIds.filter(id => id !== activeDrag.sessionId)
-    const insertAt = anchor === undefined ? nextOrder.length : nextOrder.indexOf(anchor)
-    nextOrder.splice(insertAt === -1 ? nextOrder.length : insertAt, 0, activeDrag.sessionId)
-    setSessionOrder(activeDrag.accountKey, nextOrder.map(id => id as string))
+    const nextOrder = reorderFlatRows(accountSessionIds, rendered, activeDrag.sessionId, over.id, over.half)
+    if (nextOrder === undefined) return
+    const anchor = nextOrder[nextOrder.indexOf(activeDrag.sessionId) + 1]
+    setSessionOrder(activeDrag.accountKey, nextOrder)
     if (orderBy === 'updated' || activeDrag.accountKey === UNGROUPED_KEY) return
-    insertSessionBefore(activeDrag.accountKey as WorkspaceId, activeDrag.sessionId, anchor as SessionNode['id'] | undefined).catch((reason: unknown) => {
+    insertSessionBefore(activeDrag.accountKey as WorkspaceId, activeDrag.sessionId, anchor).catch((reason: unknown) => {
       console.warn('session reorder rejected:', reason)
     })
   }
@@ -571,6 +515,7 @@ function SessionTree({
                 (orderedWorkspaces.find(workspace => workspace.workspaceId === workspaceId)?.sessionIds ?? [])
                   .map(id => list.byId[id]).filter(session => session !== undefined),
                 {
+                  descendants,
                   expandedCategories: categorySnapshot.categories
                     .filter(category => categoryExpansion[category.id] === true).map(category => category.id),
                   expandedCategoryState: categoryExpansion,
@@ -611,6 +556,9 @@ function SessionTree({
             const projectedRows = group.expanded
               ? (categoryProjection !== undefined ? categoryProjection.unclassifiedSessions : group.sessions)
               : []
+            const dragRows = categoryProjection?.pinnedSessions.length
+              ? [...categoryProjection.pinnedSessions, ...projectedRows]
+              : projectedRows
             const rowsExpanded = expandedSessionGroups.includes(group.key)
             const visibleSessionRows = rowsExpanded
               ? projectedRows
@@ -676,18 +624,10 @@ function SessionTree({
                 if (sessionDropCommitted.current) return
                 sessionDropCommitted.current = true
                 setDrag(null)
-                const base = node.orderedSessionIds
-                const targetIndex = base.indexOf(over.id)
-                if (targetIndex === -1) return
-                const anchor = over.half === 'before' ? over.id : base[targetIndex + 1]
-                if (anchor === activeDrag.sessionId) return
-                const sourceIndex = base.indexOf(activeDrag.sessionId)
-                const anchorIndex = anchor === undefined ? base.length : base.indexOf(anchor)
-                if (sourceIndex !== -1 && (anchorIndex === sourceIndex || anchorIndex === sourceIndex + 1)) return
-                const nextOrder = base.filter(id => id !== activeDrag.sessionId)
-                const insertAt = anchor === undefined ? nextOrder.length : nextOrder.indexOf(anchor)
-                nextOrder.splice(insertAt === -1 ? nextOrder.length : insertAt, 0, activeDrag.sessionId)
-                setSessionOrder(categoryAccountKey, nextOrder.map(id => id as string))
+                const next = reorderFlatRows(
+                  node.orderedSessionIds, node.sessions, activeDrag.sessionId, over.id, over.half,
+                )
+                if (next !== undefined) setSessionOrder(categoryAccountKey, next)
               }
               const categoryDragPropsFor = (sessionId: SessionNode['id']) => ({
                 start: () => {
@@ -721,9 +661,16 @@ function SessionTree({
                   invalidCategorySourceIds={invalidSourcesForTarget(node.id)}
                   onToggle={() => { setCategoryExpanded(node.id, !node.expanded) }}
                   onCreate={() => {
-                    setPendingCategorySession({ workspaceId: workspaceId!, categoryId: node.id })
+                    if (workspaceId === undefined) return
                     setGroupExpanded(group.key, true)
-                    startSession(workspaceId)
+                    setCategoryExpanded(node.id, true)
+                    const attempt = ++draftAttempt.current
+                    setDraftError(false)
+                    void startCategorySession(workspaceId, node.id).then(result => {
+                      if (attempt === draftAttempt.current && result?.ok === false) setDraftError(true)
+                    }).catch(() => {
+                      if (attempt === draftAttempt.current) setDraftError(true)
+                    })
                   }}
                   onCreateCategory={(parentId) => { onCreateCategory(workspaceId!, parentId) }}
                   onRename={async (categoryId, title) => {
@@ -825,10 +772,10 @@ function SessionTree({
               drop: (half: 'before' | 'after') => {
               /* v8 ignore next -- narrowing guard: Rows gates drop on `active`, which is false while the drag state is null. */
                 if (drag === null) return
-                commitSessionDrag(drag, { id: node.id, half })
+                commitSessionDrag(drag, { id: node.id, half }, dragRows)
               },
               end: () => {
-                if (drag?.over !== null && drag?.over !== undefined) commitSessionDrag(drag, drag.over)
+                if (drag?.over !== null && drag?.over !== undefined) commitSessionDrag(drag, drag.over, dragRows)
                 else setDrag(null)
                 sessionDropCommitted.current = false
               },
@@ -957,6 +904,12 @@ function SessionTree({
 
   return (
     <div className={clsx(css.treeBody, css.wide)}>
+      {draftError && (
+        <div className={css.draftError} role="alert">
+          <span>{t('category.startFailed')}</span>
+          <button type="button" onClick={() => setDraftError(false)}>{t('close')}</button>
+        </div>
+      )}
       {workspaceDropAtListStart && <span className={css.listTopDropIndicator} aria-hidden="true" />}
       <div
         className={clsx(css.list, workspaceDropAtListStart && css.listTopDropActive)}
@@ -983,11 +936,13 @@ function SessionTree({
 function sessionDeleteFailureMessage(reason: unknown, t: WorkspaceBrowserProps['t']): string {
   const raw = reason instanceof Error ? reason.message : String(reason)
   if (raw.includes('session-log-not-found')) return t('delete.session.missingLog')
+  if (raw.includes('archive-failed')) return t('delete.session.archiveFailed')
   if (raw.includes('disposed')) return t('delete.session.disposed')
   return raw
 }
 
-/** The flat "In one list" body: every session is one draggable top-level row. */function FlatList({
+/** The flat "In one list" body: every session is one draggable top-level row. */
+function FlatList({
   useSessions, open, forkSession, onSessionRename, onSessionArchive, onSessionUnarchive, onSessionDelete,
   onSessionPin, onSessionUnpin, archivedSessionIds, pinnedSessionIds, archivedSessionIdsRaw, archivedFilter,
   orderBy, sessionOrderByAccount, sessionUpdatedAtByAccount, syncSessionOrderAccount, setSessionOrder, t,
@@ -1015,10 +970,11 @@ function sessionDeleteFailureMessage(reason: unknown, t: WorkspaceBrowserProps['
 >) {
   const list = useSessions(s => s)
   const baseRows = useMemo(
-    () => deriveFlat(list, archivedSessionIds, pinnedSessionIds, archivedSessionIdsRaw, archivedFilter),
-    [list, archivedSessionIds, pinnedSessionIds, archivedSessionIdsRaw, archivedFilter],
+    () => deriveFlat(list, archivedSessionIds, pinnedSessionIds, archivedSessionIdsRaw, 'show'),
+    [list, archivedSessionIds, pinnedSessionIds, archivedSessionIdsRaw],
   )
   const sessionIds = useMemo(() => baseRows.map(row => row.id), [baseRows])
+  const current = currentSessionId(list)
   const previousOrderBy = useRef(orderBy)
   useEffect(() => {
     if (list.phase !== 'ready') return
@@ -1038,14 +994,14 @@ function sessionDeleteFailureMessage(reason: unknown, t: WorkspaceBrowserProps['
       syncSessionOrderAccount(FLAT_SESSION_ORDER_KEY, next.order.map(id => id as string), next.updatedAt)
     }
   }, [list, orderBy, sessionOrderByAccount, sessionUpdatedAtByAccount, sessionIds, syncSessionOrderAccount])
-  const rows = useMemo(() => {
-    const byId = new Map(baseRows.map(row => [row.id, row]))
-    return reconciledSessionOrder(sessionIds, sessionOrderByAccount[FLAT_SESSION_ORDER_KEY])
-      .flatMap((id) => {
-        const row = byId.get(id)
-        return row === undefined ? [] : [row]
-      })
-  }, [baseRows, sessionOrderByAccount, sessionIds])
+  const fullOrder = useMemo(
+    () => reconciledSessionOrder(sessionIds, sessionOrderByAccount[FLAT_SESSION_ORDER_KEY]),
+    [sessionIds, sessionOrderByAccount],
+  )
+  const rows = useMemo(
+    () => projectFlatRows(baseRows, fullOrder, archivedFilter),
+    [baseRows, fullOrder, archivedFilter],
+  )
   const [drag, setDrag] = useState<DragState | null>(null)
   const dropCommitted = useRef(false)
   useNativeDragAcceptance(drag !== null)
@@ -1053,17 +1009,8 @@ function sessionDeleteFailureMessage(reason: unknown, t: WorkspaceBrowserProps['
     if (dropCommitted.current) return
     dropCommitted.current = true
     setDrag(null)
-    const targetIndex = rows.findIndex(row => row.id === over.id)
-    if (targetIndex === -1) return
-    const anchor = over.half === 'before' ? over.id : rows[targetIndex + 1]?.id
-    if (anchor === activeDrag.sessionId) return
-    const sourceIndex = rows.findIndex(row => row.id === activeDrag.sessionId)
-    const anchorIndex = anchor === undefined ? rows.length : rows.findIndex(row => row.id === anchor)
-    if (sourceIndex !== -1 && (anchorIndex === sourceIndex || anchorIndex === sourceIndex + 1)) return
-    const nextOrder = rows.map(row => row.id).filter(id => id !== activeDrag.sessionId)
-    const insertAt = anchor === undefined ? nextOrder.length : nextOrder.indexOf(anchor)
-    nextOrder.splice(insertAt === -1 ? nextOrder.length : insertAt, 0, activeDrag.sessionId)
-    setSessionOrder(FLAT_SESSION_ORDER_KEY, nextOrder.map(id => id as string))
+    const next = reorderFlatRows(fullOrder, rows, activeDrag.sessionId, over.id, over.half)
+    if (next !== undefined) setSessionOrder(FLAT_SESSION_ORDER_KEY, next)
   }
   const now = Date.now()
   return (
@@ -1078,7 +1025,7 @@ function sessionDeleteFailureMessage(reason: unknown, t: WorkspaceBrowserProps['
             <SessionNodeItem
               key={node.id}
               node={node}
-              currentId={currentSessionId(list)}
+              currentId={current}
               now={now}
               onOpen={open}
               onRename={onSessionRename}
@@ -1120,7 +1067,7 @@ function sessionDeleteFailureMessage(reason: unknown, t: WorkspaceBrowserProps['
 
 interface RemoteSearchState {
   query: string
-  status: 'idle' | 'loading' | 'ready' | 'error'
+  status: 'idle' | 'loading' | 'ready' | 'metadata' | 'error'
   items: readonly SessionSearchResultItem[]
   hasMore: boolean
 }
@@ -1131,11 +1078,13 @@ function SearchResults({
   open,
   workspaces,
   archivedSessionIds,
+  archivedFilter,
+  pinnedSessionIds,
   query,
   remote,
   resultLimit,
   t,
-}: Pick<SessionTreeProps, 'useSessions' | 'open' | 't'> & {
+}: Pick<SessionTreeProps, 'useSessions' | 'open' | 't' | 'archivedFilter' | 'pinnedSessionIds'> & {
   workspaces: readonly WorkspaceView[]
   archivedSessionIds: readonly SessionNode['id'][]
   query: string
@@ -1147,9 +1096,10 @@ function SearchResults({
     ? remote
     : { query, status: 'loading' as const, items: [], hasMore: false }
   const results = useMemo(
-    () => deriveSearchResults(list, workspaces, query, archivedSessionIds, currentRemote, resultLimit),
-    [list, workspaces, query, archivedSessionIds, currentRemote, resultLimit],
+    () => deriveSearchResults(list, workspaces, query, archivedSessionIds, currentRemote, resultLimit, pinnedSessionIds, archivedFilter),
+    [list, workspaces, query, archivedSessionIds, currentRemote, resultLimit, pinnedSessionIds, archivedFilter],
   )
+  const current = currentSessionId(list)
   const pending = currentRemote.status === 'loading'
   const failed = currentRemote.status === 'error'
 
@@ -1161,7 +1111,7 @@ function SearchResults({
             <SearchResultItem
               key={result.id}
               result={result}
-              currentId={currentSessionId(list)}
+              currentId={current}
               onOpen={open}
               t={t}
             />
@@ -1170,12 +1120,15 @@ function SearchResults({
         {pending && (
           <div className={css.searchStatus} role="status">{t('search.pending')}</div>
         )}
+        {currentRemote.status === 'metadata' && (
+          <div className={css.searchStatus} role="status">{t('search.metadataOnly')}</div>
+        )}
         {failed && (
           <div className={css.searchWarning} role="status">
             {t('search.unavailable')}
           </div>
         )}
-        {!pending && results.items.length === 0 && (
+        {!pending && !failed && results.items.length === 0 && (
           <div className={css.empty}>{t('search.noMatches')}</div>
         )}
         {results.hasMore && (
@@ -1202,6 +1155,7 @@ export function WorkspaceBrowser({
   useStore,
   actions,
   startSession,
+  startCategorySession,
   open,
   renameSession,
   forkSession,
@@ -1331,7 +1285,7 @@ export function WorkspaceBrowser({
         if (controller.signal.aborted) return
         setRemoteSearch({
           query: normalizedQuery,
-          status: 'ready',
+          status: result.metadataOnly ? 'metadata' : 'ready',
           items: result.items,
           hasMore: result.hasMore,
         })
@@ -1470,6 +1424,8 @@ export function WorkspaceBrowser({
     })
   }
   const onSessionDelete = (sessionId: SessionNode['id'], currentTitle: string) => {
+    setSessionUndoError(null)
+    setSessionUndoNotice(null)
     setSessionDeleteTarget({ sessionId, title: currentTitle })
     setSessionDeleteError(null)
   }
@@ -1514,22 +1470,22 @@ export function WorkspaceBrowser({
   // after a misclick is the only moment the user knows they misclicked.
   const [sessionUndoError, setSessionUndoError] = useState<string | null>(null)
   const [sessionUndoNotice, setSessionUndoNotice] = useState<string | null>(null)
+  const [undoing, setUndoing] = useState(false)
   const onUndoDelete = async () => {
+    if (sessionDeleteDone === null || undoing || sessionUndoNotice !== null) return
+    setUndoing(true)
     setSessionUndoError(null)
-    setSessionUndoNotice(null)
     try {
-      const outcome = await undoDeleteSession()
-      setSessionDeleteDone(null)
+      const outcome = await undoDeleteSession(sessionDeleteDone.batchId)
       if (outcome.failed.length === 0) {
-        setSessionUndoNotice(t('delete.session.undoDone', { n: outcome.restored.length }))
+        setSessionUndoNotice(restoreFeedback(outcome, t))
       } else {
-        setSessionUndoError(t('delete.session.undoPartial', {
-          n: outcome.restored.length,
-          failed: outcome.failed.length,
-        }))
+        setSessionUndoError(restoreFeedback(outcome, t))
       }
     } catch (reason: unknown) {
-      setSessionUndoError(sessionDeleteFailureMessage(reason, t))
+      setSessionUndoError(restoreError(reason, t))
+    } finally {
+      setUndoing(false)
     }
   }
 
@@ -1678,7 +1634,7 @@ export function WorkspaceBrowser({
                 tabIndex={searchExpanded ? 0 : -1}
                 onChange={(e) => { setQuery(sanitizeSearchQuery(e.target.value)) }}
                 onKeyDown={(e) => {
-                  if (e.key !== 'Escape') return
+                  if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229 || e.key !== 'Escape') return
                   setQuery('')
                   setSearchExpanded(false)
                 }}
@@ -1792,6 +1748,8 @@ export function WorkspaceBrowser({
               open={open}
               workspaces={workspaces}
               archivedSessionIds={archivedSessionIds}
+              archivedFilter={archivedFilter}
+              pinnedSessionIds={pinnedSessionIds}
               query={normalizedQuery}
               remote={remoteSearch}
               resultLimit={searchResultLimit}
@@ -1842,6 +1800,7 @@ export function WorkspaceBrowser({
                 archivedFilter={archivedFilter}
                 nestWorkspaces={groupBy === 'workspace-tree'}
                 startSession={startSession}
+                startCategorySession={startCategorySession}
                 open={open}
                 insertWorkspaceBefore={insertWorkspaceBefore}
                 insertSessionBefore={insertSessionBefore}
@@ -1879,7 +1838,13 @@ export function WorkspaceBrowser({
       )}>
         <input className={css.renameInput} aria-label={t('field.categoryName')} autoFocus disabled={categoryBusy}
           value={categoryDraft} onChange={event => { setCategoryDraft(event.target.value); setCategoryError(null) }}
-          onKeyDown={event => { if (event.key === 'Enter') confirmCategoryCreate() }} />
+          onKeyDown={event => {
+            if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) {
+              event.stopPropagation()
+              return
+            }
+            if (event.key === 'Enter') confirmCategoryCreate()
+          }} />
         {categoryError !== null && <div className={css.error}>{categoryError}</div>}
       </Modal>
 
@@ -2093,19 +2058,22 @@ export function WorkspaceBrowser({
 
       <Modal
         open={sessionDeleteDone !== null}
-        onClose={() => { setSessionDeleteDone(null) }}
+        onClose={() => { if (!undoing) setSessionDeleteDone(null) }}
         closeLabel={t('close')}
-        title={t('delete.session.done')}
+        title={sessionUndoNotice ?? t('delete.session.done')}
         footer={(
           <>
-            <Button variant="outline" onClick={() => { setSessionDeleteDone(null) }}>{t('close')}</Button>
-            <Button variant="primary" onClick={() => { void onUndoDelete() }}>{t('delete.session.undo')}</Button>
+            <Button variant="outline" disabled={undoing} onClick={() => { setSessionDeleteDone(null) }}>{t('close')}</Button>
+            {sessionUndoNotice === null && (
+              <Button variant="primary" disabled={undoing} onClick={() => { void onUndoDelete() }}>
+                {t(undoing ? 'delete.session.restoring' : 'delete.session.undo')}
+              </Button>
+            )}
           </>
         )}
       >
         {sessionUndoError !== null && <div className={css.renameError} role="alert">{sessionUndoError}</div>}
-        {sessionUndoNotice !== null && <div className={css.deleteStatus} role="status">{sessionUndoNotice}</div>}
-        {sessionDeleteDone !== null && sessionDeleteDone.artifactCount > 0 && (
+        {sessionUndoNotice === null && sessionDeleteDone !== null && sessionDeleteDone.artifactCount > 0 && (
           <div className={css.deleteStatus}>{t('delete.session.artifactCount', { n: sessionDeleteDone.artifactCount })}</div>
         )}
       </Modal>

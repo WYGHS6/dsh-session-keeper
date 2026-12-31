@@ -12,7 +12,17 @@
 // ⚠️ 这里的 *Result 接口记的是内层 value 的形状：线上每个结果都多包一层
 // `{ ok: true; value: … } | { ok: false; error: … }`（服务返回形状，typert
 // 描述符的 result schema 记的就是它）。读取方要剥两层，别只剥一层。
-import type { RecycleScope, StoredSessionId } from './recycle.ts'
+
+/** A stored Session's durable identity, e.g. `session-<uuid>`. */
+export type StoredSessionId = string
+
+/** How much of a Session a delete takes with it. */
+export type RecycleScope = 'record' | 'artifacts' | 'everything'
+
+/** Wire descriptors wrap each recycle payload in a success/failure envelope. */
+export type RecycleReply<T> =
+  | { ok: true; value: T }
+  | { ok: false; error: { code: string; sessionId?: string; batchId?: string } }
 
 /** One entry of a delete batch, as the browser sees it. */
 export interface RecycledSessionSummary {
@@ -138,11 +148,15 @@ export interface SessionRecycleScanResult {
 export interface SessionRecycleTranscriptRequest {
   sessionId: string
   limit?: number
+  /** If supplied, never read the live or a different batch's copy of this session. */
+  batchId?: string
 }
 
 /** Result: the readable transcript. */
 export interface SessionRecycleTranscriptResult {
   sessionId: StoredSessionId
+  /** Exact batch that supplied a named preview. Absent for legacy requests. */
+  batchId?: string
   found: boolean
   trashed: boolean
   total: number
